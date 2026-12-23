@@ -25,7 +25,11 @@ final class SkywatchAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Toggle HUD (Option+Space)", action: #selector(toggleHUD), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Toggle Command Capsule (⌥Space)", action: #selector(toggleHUD), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Preview Visual Overlay", action: #selector(previewOverlay), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Preferences…", action: #selector(openPreferences), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "Setup Wizard…", action: #selector(openOnboarding), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Skywatch", action: #selector(quitApp), keyEquivalent: "q"))
         item.menu = menu
@@ -38,6 +42,18 @@ final class SkywatchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleHUD() {
         controller?.toggleHUD()
+    }
+
+    @objc private func previewOverlay() {
+        controller?.runDemoOverlay()
+    }
+
+    @objc private func openPreferences() {
+        controller?.openPreferences()
+    }
+
+    @objc private func openOnboarding() {
+        controller?.openOnboarding()
     }
 
     @objc private func quitApp() {

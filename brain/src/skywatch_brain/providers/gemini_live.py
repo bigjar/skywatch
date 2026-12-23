@@ -8,7 +8,7 @@ from google import genai
 from google.genai import types
 
 from ..config import Settings
-from ..grounding import parse_normalized_box_json
+from ..grounding import parse_som_or_box_json
 from ..protocol import HDFrameMetadata, WireRect
 from ..tools import SYSTEM_PROMPT, TOOL_SPECS
 from .base import LiveProvider, ProviderCallbacks
@@ -16,11 +16,18 @@ from .base import LiveProvider, ProviderCallbacks
 logger = logging.getLogger("skywatch.gemini")
 
 
-GROUNDING_PROMPT_TEMPLATE = """Locate the exact UI element described as: "{target}".
-Return ONLY a JSON object in this exact format:
+SOM_GROUNDING_PROMPT = """Locate the exact UI element described as: "{target}".
+The image may contain numbered Set-of-Mark boxes [1], [2], ... corresponding to:
+{som_legend}
+
+If one of the numbered boxes matches the target, return ONLY JSON:
+{{"found": true, "som_id": <integer>}}
+
+Otherwise, if the element is visible but not boxed, return ONLY JSON:
 {{"found": true, "box_2d": [ymin, xmin, ymax, xmax]}}
-where coordinates are integers normalized to 0..1000 (ymin, xmin is top-left; ymax, xmax is bottom-right).
-If the element is not visible in this image, return {{"found": false, "box_2d": [0, 0, 0, 0]}}.
+where coordinates are integers normalized to 0..1000.
+
+If not visible at all, return {{"found": false}}.
 """
 
 
@@ -96,8 +103,6 @@ class GeminiLiveProvider(LiveProvider):
             )
 
     async def interrupt(self, reason: str) -> None:
-        # Gemini Live handles audio barge-in natively; for hard Esc/mouse interrupts,
-        # send a concise turn notice so the model pauses its current plan.
         session = self._session
         if not session:
             return
@@ -106,7 +111,7 @@ class GeminiLiveProvider(LiveProvider):
                 await session.send_client_content(
                     turns=types.Content(
                         role="user",
-                        parts=[types.Part(text=f"[SYSTEM INTERRUPT: {reason}. Stop current actions immediately and wait for instructions.]")],
+                        parts=[types.Part(text=f"[SYSTEM INTERRUPT: {reason}. Stop immediately and wait.]")],
                     ),
                     turn_complete=True,
                 )
@@ -118,9 +123,13 @@ class GeminiLiveProvider(LiveProvider):
         jpeg: bytes,
         target: str,
         meta: HDFrameMetadata,
-    ) -> WireRect | None:
+        som_legend: str = "",
+    ) -> tuple[int | None, WireRect | None]:
         try:
-            prompt = GROUNDING_PROMPT_TEMPLATE.format(target=target)
+            prompt = SOM_GROUNDING_PROMPT.format(
+                target=target,
+                som_legend=som_legend or "(no pre-marked boxes)",
+            )
             resp = await self._client.aio.models.generate_content(
                 model=self.vision_model,
                 contents=[
@@ -132,11 +141,25 @@ class GeminiLiveProvider(LiveProvider):
                     response_mime_type="application/json",
                 ),
             )
-            raw_text = resp.text or ""
-            return parse_normalized_box_json(raw_text, meta)
+            return parse_som_or_box_json(resp.text or "", meta)
         except Exception as exc:
-            logger.warning("Gemini HD grounding failed: %s", exc)
-            return None
+            logger.warning("Gemini HD/SoM grounding failed: %s", exc)
+            return None, None
+
+    async def generate_plan(self, prompt: str, jpeg: bytes | None = None) -> str:
+        contents: list[Any] = []
+        if jpeg:
+            contents.append(types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"))
+        contents.append(prompt)
+        resp = await self._client.aio.models.generate_content(
+            model=self.vision_model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
+            ),
+        )
+        return resp.text or ""
 
     async def _session_loop(self) -> None:
         callbacks = self._callbacks

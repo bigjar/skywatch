@@ -14,6 +14,8 @@ final class AudioIO {
     private let playbackQueue = DispatchQueue(label: "com.skywatch.audio.playback")
 
     var onMicPCM16: ((Data) -> Void)?
+    var onMicLevel: ((Double) -> Void)?
+    var onAgentLevel: ((Double) -> Void)?
 
     init() {
         engine.attach(playerNode)
@@ -49,13 +51,14 @@ final class AudioIO {
 
         ensureEngineStarted()
         isMicRunning = true
-        NSLog("[Skywatch][Audio] Mic capture started (AEC enabled, target 16kHz PCM16).")
+        NSLog("[Skywatch][Audio] Mic capture started (AEC enabled, 16kHz PCM16 + RMS metering).")
     }
 
     func stopMic() {
         guard isMicRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         isMicRunning = false
+        onMicLevel?(0.0)
     }
 
     func enqueueAgentPCM16(_ data: Data) {
@@ -75,22 +78,30 @@ final class AudioIO {
             }
             buffer.frameLength = AVAudioFrameCount(sampleCount)
 
+            var sumSq: Double = 0
             data.withUnsafeBytes { rawBuf in
                 let samples = rawBuf.bindMemory(to: Int16.self)
                 for i in 0..<sampleCount {
-                    channelData[i] = Float(samples[i]) / 32768.0
+                    let f = Float(samples[i]) / 32768.0
+                    channelData[i] = f
+                    sumSq += Double(f * f)
                 }
             }
+            let rms = sqrt(sumSq / Double(max(1, sampleCount)))
+            let normalized = min(1.0, rms * 4.5)
+            self.onAgentLevel?(normalized)
 
-            self.playerNode.scheduleBuffer(buffer, completionHandler: nil)
+            self.playerNode.scheduleBuffer(buffer) { [weak self] in
+                self?.onAgentLevel?(0.0)
+            }
         }
     }
 
-    /// Immediately clears queued TTS audio on user barge-in or interrupt.
     func flushPlayback() {
         playbackQueue.async { [weak self] in
             guard let self else { return }
             self.playerNode.stop()
+            self.onAgentLevel?(0.0)
             if self.isEngineStarted {
                 self.playerNode.play()
             }
@@ -138,8 +149,18 @@ final class AudioIO {
             return
         }
 
-        let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
-        let data = Data(bytes: int16Ptr[0], count: byteCount)
+        let count = Int(outBuffer.frameLength)
+        let samples = int16Ptr[0]
+        var sumSq: Double = 0
+        for i in 0..<count {
+            let f = Double(samples[i]) / 32768.0
+            sumSq += f * f
+        }
+        let rms = sqrt(sumSq / Double(max(1, count)))
+        onMicLevel?(min(1.0, rms * 5.0))
+
+        let byteCount = count * MemoryLayout<Int16>.size
+        let data = Data(bytes: samples, count: byteCount)
         onMicPCM16?(data)
     }
 }

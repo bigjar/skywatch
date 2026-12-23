@@ -1,46 +1,77 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from .audit import AuditLogger
 from .grounding import PrecisionGrounder, summarize_ax_tree
-from .protocol import ActionCommand, ConfirmRequest, OverlayItem, WireRect
+from .protocol import (
+    ActionCommand,
+    ActivityEvent,
+    AXWindowSnapshot,
+    ConfirmRequest,
+    OverlayItem,
+    WireRect,
+)
 from .safety import evaluate_action_safety
 from .state import SessionState
 
+logger = logging.getLogger("skywatch.tools")
+
 SendControlFn = Callable[[str, dict[str, Any]], Awaitable[None]]
+PlanExecuteFn = Callable[[str, int], Awaitable[dict[str, Any]]]
 
 
-SYSTEM_PROMPT = """You are Skywatch, a real-time macOS computer-use and visual-guidance assistant.
-You receive live screen updates and voice/text instructions from the user.
+SYSTEM_PROMPT = """You are Skywatch, a commercial-grade real-time macOS computer-use and visual-guidance assistant.
+You receive live screen updates, active Accessibility trees, and voice/text instructions from the user.
 
 Capabilities & Rules:
-1. You have BOTH visual Overlay tools (`overlay_highlight`, `overlay_circle`, `overlay_arrow`, `overlay_clear`) and macOS desktop control tools (`click_target`, `type_text`, `press_hotkey`, `scroll`, `open_app`, `wait_ms`, `inspect_ui_tree`).
+1. You have visual Overlay tools (`overlay_highlight`, `overlay_circle`, `overlay_arrow`, `overlay_spotlight`, `overlay_clear`), desktop control tools (`click_target`, `type_text`, `press_hotkey`, `scroll`, `open_app`, `wait_ms`, `inspect_ui_tree`), fast hybrid macOS shortcuts (`open_url`, `clipboard_read`, `clipboard_write`, `run_applescript`), and the Slow-Brain multi-step orchestrator (`plan_and_execute`).
 2. Respect the current mode:
-   - In GUIDE mode: NEVER call desktop control tools (`click_target`, `type_text`, etc.). Instead, use `overlay_highlight`, `overlay_circle`, and `overlay_arrow` to visually point out buttons/areas while explaining clearly.
-   - In ACT mode: Execute desktop tasks directly, using concise visual overlays when helpful so the user can follow your steps.
-3. Prefer semantic `target` names (exact button/field labels visible on screen) so Skywatch's L1 Accessibility grounder hits pixel-perfect coordinates in <50ms. You may also pass `approx_x` and `approx_y` (in logical screen coordinates) to speed up L2 1:1 HD ROI grounding when clicking custom UI or icons.
-4. Set `requires_confirm=true` before irreversible, external-impact, or sensitive actions (sending emails/messages, deleting files, payments, terminal commands with side effects).
-5. Keep spoken responses brief, natural, and interruptible. If the user interrupts or steers mid-task, immediately adapt.
+   - In GUIDE mode: NEVER call desktop control tools (`click_target`, `type_text`, `run_applescript`, etc.). Instead, use `overlay_spotlight`, `overlay_highlight`, `overlay_circle`, and `overlay_arrow` with `step_number` to walk the user visually through the UI.
+   - In ACT mode: For simple 1-2 step actions, execute directly. For complex multi-step workflows (3+ steps across apps/forms), prefer calling `plan_and_execute(goal)` so the user sees a live step timeline in the HUD.
+3. Prefer fast hybrid macOS tools (`open_url`, `open_app`, `clipboard_read`, `run_applescript`) when faster and more reliable than blind clicking.
+4. Prefer exact visible labels in `target` so L1 AX grounder hits in <50ms; optionally include `approx_x`/`approx_y` to accelerate L2 Set-of-Mark + 1:1 HD ROI grounding.
+5. Every desktop action returns closed-loop post-action verification (`ui_changed`, `active_app`, `window_title`) — verify before proceeding.
+6. Set `requires_confirm=true` before sensitive or irreversible operations. Keep spoken feedback crisp, natural, and immediately interruptible.
 """
 
 
 TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "overlay_highlight",
-        "description": "Draw a glowing highlight box and optional label over a UI element on the user's screen.",
+        "description": "Draw a glowing highlight box and optional numbered step label over a UI element.",
         "parameters": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Visible label or description of the UI element to highlight."},
-                "label": {"type": "string", "description": "Short caption pill to display above the box."},
+                "target": {"type": "string", "description": "Visible label or description of the UI element."},
+                "label": {"type": "string", "description": "Short caption pill displayed above the box."},
+                "step_number": {"type": "integer", "description": "Optional step badge number (1, 2, 3...)."},
                 "color": {"type": "string", "enum": ["sky", "amber", "emerald", "rose"]},
-                "approx_x": {"type": "number", "description": "Optional approximate X in logical screen points."},
-                "approx_y": {"type": "number", "description": "Optional approximate Y in logical screen points."},
-                "ttl_ms": {"type": "integer", "description": "Duration in ms before fading out (default 4000)."},
+                "approx_x": {"type": "number"},
+                "approx_y": {"type": "number"},
+                "ttl_ms": {"type": "integer"},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "overlay_spotlight",
+        "description": "Dim the surrounding screen gently with a luminous cutout spotlighting a single UI control (ideal for Guide mode).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "label": {"type": "string"},
+                "step_number": {"type": "integer"},
+                "color": {"type": "string", "enum": ["sky", "amber", "emerald", "rose"]},
+                "approx_x": {"type": "number"},
+                "approx_y": {"type": "number"},
+                "ttl_ms": {"type": "integer"},
             },
             "required": ["target"],
         },
@@ -51,8 +82,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "UI element label or description."},
-                "label": {"type": "string", "description": "Optional short caption."},
+                "target": {"type": "string"},
+                "label": {"type": "string"},
+                "step_number": {"type": "integer"},
                 "color": {"type": "string", "enum": ["sky", "amber", "emerald", "rose"]},
                 "approx_x": {"type": "number"},
                 "approx_y": {"type": "number"},
@@ -63,13 +95,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "overlay_arrow",
-        "description": "Draw a directional arrow from one UI region/point to another to guide the user.",
+        "description": "Draw a smooth curved directional arrow from one UI region/point to another.",
         "parameters": {
             "type": "object",
             "properties": {
-                "from_target": {"type": "string", "description": "Starting UI element description."},
-                "to_target": {"type": "string", "description": "Destination UI element description."},
+                "from_target": {"type": "string"},
+                "to_target": {"type": "string"},
                 "label": {"type": "string"},
+                "step_number": {"type": "integer"},
                 "color": {"type": "string", "enum": ["sky", "amber", "emerald", "rose"]},
                 "from_x": {"type": "number"},
                 "from_y": {"type": "number"},
@@ -91,35 +124,46 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "filter_text": {"type": "string", "description": "Optional substring to filter elements by label or role."},
+                "filter_text": {"type": "string"},
             },
         },
     },
     {
-        "name": "click_target",
-        "description": "Click a UI element on screen (Act mode only). Uses AX tree first and 1:1 HD vision fallback.",
+        "name": "plan_and_execute",
+        "description": "Delegate a complex multi-step workflow to Skywatch's Slow-Brain Planner, displaying a live step timeline in the HUD.",
         "parameters": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Exact or descriptive label of the button/link/field to click."},
-                "button": {"type": "string", "enum": ["left", "right"], "description": "Mouse button (default left)."},
-                "clicks": {"type": "integer", "description": "1 for single click, 2 for double click."},
+                "goal": {"type": "string", "description": "Clear description of the multi-step goal to accomplish."},
+            },
+            "required": ["goal"],
+        },
+    },
+    {
+        "name": "click_target",
+        "description": "Click a UI element on screen (Act mode only). Uses L1 AX tree first and L2 Set-of-Mark + 1:1 HD vision fallback, returning closed-loop verification.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "button": {"type": "string", "enum": ["left", "right"]},
+                "clicks": {"type": "integer"},
                 "approx_x": {"type": "number"},
                 "approx_y": {"type": "number"},
-                "requires_confirm": {"type": "boolean", "description": "Set true for sensitive or irreversible clicks."},
+                "requires_confirm": {"type": "boolean"},
             },
             "required": ["target"],
         },
     },
     {
         "name": "type_text",
-        "description": "Type text into the currently focused field, or optionally click a target field first (Act mode only).",
+        "description": "Type text (IME-safe for Chinese/CJK/emoji via clipboard preservation) into the focused field or an optional target field (Act mode only).",
         "parameters": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "Text to type."},
-                "target": {"type": "string", "description": "Optional text field label to focus before typing."},
-                "press_enter": {"type": "boolean", "description": "Whether to press Return after typing."},
+                "text": {"type": "string"},
+                "target": {"type": "string"},
+                "press_enter": {"type": "boolean"},
                 "requires_confirm": {"type": "boolean"},
             },
             "required": ["text"],
@@ -131,11 +175,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "keys": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Key sequence including modifiers like cmd, shift, option, ctrl.",
-                },
+                "keys": {"type": "array", "items": {"type": "string"}},
                 "requires_confirm": {"type": "boolean"},
             },
             "required": ["keys"],
@@ -148,8 +188,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                "amount": {"type": "integer", "description": "Scroll pixel delta magnitude (default 360)."},
-                "target": {"type": "string", "description": "Optional element to hover before scrolling."},
+                "amount": {"type": "integer"},
+                "target": {"type": "string"},
             },
             "required": ["direction"],
         },
@@ -159,10 +199,46 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "Launch or focus a macOS application by name, e.g. 'Safari', 'Notes', 'Terminal' (Act mode only).",
         "parameters": {
             "type": "object",
-            "properties": {
-                "app_name": {"type": "string"},
-            },
+            "properties": {"app_name": {"type": "string"}},
             "required": ["app_name"],
+        },
+    },
+    {
+        "name": "open_url",
+        "description": "Open an HTTP/HTTPS URL directly in the user's default macOS browser (Act mode only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "requires_confirm": {"type": "boolean"},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "clipboard_read",
+        "description": "Read the current plain-text content of the macOS system clipboard.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "clipboard_write",
+        "description": "Copy plain text to the macOS system clipboard (Act mode only).",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "run_applescript",
+        "description": "Execute a concise macOS AppleScript snippet for fast native app automation (Act mode only, safety-checked).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "script": {"type": "string"},
+                "requires_confirm": {"type": "boolean"},
+            },
+            "required": ["script"],
         },
     },
     {
@@ -170,9 +246,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "Wait briefly for a UI transition or animation to finish.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "ms": {"type": "integer", "description": "Milliseconds to wait (max 5000)."},
-            },
+            "properties": {"ms": {"type": "integer"}},
             "required": ["ms"],
         },
     },
@@ -185,10 +259,14 @@ class ToolExecutor:
         state: SessionState,
         grounder: PrecisionGrounder,
         send_control: SendControlFn,
+        audit: AuditLogger | None = None,
+        plan_execute_fn: PlanExecuteFn | None = None,
     ) -> None:
         self.state = state
         self.grounder = grounder
         self.send_control = send_control
+        self.audit = audit
+        self.plan_execute_fn = plan_execute_fn
 
     async def execute(self, name: str, args: dict[str, Any], epoch_id: int) -> dict[str, Any]:
         started = time.perf_counter()
@@ -202,6 +280,35 @@ class ToolExecutor:
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         result.setdefault("latency_ms", elapsed_ms)
+
+        if result.get("ok"):
+            self.state.metrics.actions_ok += 1
+
+        if self.audit:
+            self.audit.record(
+                "tool_call",
+                {
+                    "tool": name,
+                    "epoch_id": epoch_id,
+                    "ok": result.get("ok", False),
+                    "source": result.get("source"),
+                    "latency_ms": elapsed_ms,
+                    "error": result.get("error"),
+                },
+            )
+
+        badge = str(result.get("source") or ("OK" if result.get("ok") else "ERR")).upper()
+        await self.send_control(
+            "activity.event",
+            ActivityEvent(
+                id=f"ev_{uuid.uuid4().hex[:6]}",
+                role="tool",
+                title=name,
+                detail=str(args.get("target") or args.get("app_name") or args.get("url") or args.get("goal") or "")[:64]
+                or (None if result.get("ok") else str(result.get("error"))),
+                badge=badge,
+            ).model_dump(),
+        )
         return result
 
     async def _dispatch(self, name: str, args: dict[str, Any], epoch_id: int) -> dict[str, Any]:
@@ -209,11 +316,25 @@ class ToolExecutor:
             summary = summarize_ax_tree(self.state.latest_ax, filter_text=args.get("filter_text"))
             return {"ok": True, "ui_tree": summary}
 
+        if name == "clipboard_read":
+            return await self._dispatch_action(
+                ActionCommand(action_id=f"act_{uuid.uuid4().hex[:8]}", kind="clipboard_read", verify_after=False),
+                epoch_id=epoch_id,
+            )
+
+        if name == "plan_and_execute":
+            if not self.plan_execute_fn:
+                return {"ok": False, "error": "planner_unavailable"}
+            goal = str(args.get("goal", "")).strip()
+            if not goal:
+                return {"ok": False, "error": "missing_goal"}
+            return await self.plan_execute_fn(goal, epoch_id)
+
         if name == "overlay_clear":
             await self.send_control("overlay.clear", {"ids": None})
             return {"ok": True}
 
-        if name == "overlay_highlight":
+        if name in {"overlay_highlight", "overlay_spotlight"}:
             target = str(args.get("target", ""))
             grounded = await self.grounder.ground(
                 target=target,
@@ -222,18 +343,36 @@ class ToolExecutor:
             )
             if not grounded:
                 return {"ok": False, "error": f"could_not_locate:{target}"}
-            item = OverlayItem(
-                id=f"box_{uuid.uuid4().hex[:6]}",
-                kind="box",
-                x=grounded.rect.x,
-                y=grounded.rect.y,
-                w=grounded.rect.w,
-                h=grounded.rect.h,
-                label=args.get("label") or grounded.matched_label,
-                color=args.get("color", "sky"),
-                ttl_ms=int(args.get("ttl_ms", 4500)),
+
+            items = []
+            if name == "overlay_spotlight":
+                items.append(
+                    OverlayItem(
+                        id=f"spot_{uuid.uuid4().hex[:6]}",
+                        kind="spotlight",
+                        x=grounded.rect.x,
+                        y=grounded.rect.y,
+                        w=grounded.rect.w,
+                        h=grounded.rect.h,
+                        color=args.get("color", "emerald"),
+                        ttl_ms=int(args.get("ttl_ms", 5000)),
+                    ).model_dump()
+                )
+            items.append(
+                OverlayItem(
+                    id=f"box_{uuid.uuid4().hex[:6]}",
+                    kind="box",
+                    x=grounded.rect.x,
+                    y=grounded.rect.y,
+                    w=grounded.rect.w,
+                    h=grounded.rect.h,
+                    label=args.get("label") or grounded.matched_label,
+                    step_number=args.get("step_number"),
+                    color=args.get("color", "emerald" if name == "overlay_spotlight" else "sky"),
+                    ttl_ms=int(args.get("ttl_ms", 5000)),
+                ).model_dump()
             )
-            await self.send_control("overlay.draw", {"items": [item.model_dump()], "replace": False})
+            await self.send_control("overlay.draw", {"items": items, "replace": False, "edge_state": "guiding"})
             return {"ok": True, "source": grounded.source, "rect": grounded.rect.model_dump()}
 
         if name == "overlay_circle":
@@ -254,10 +393,11 @@ class ToolExecutor:
                 w=diameter,
                 h=diameter,
                 label=args.get("label") or grounded.matched_label,
+                step_number=args.get("step_number"),
                 color=args.get("color", "emerald"),
-                ttl_ms=int(args.get("ttl_ms", 4500)),
+                ttl_ms=int(args.get("ttl_ms", 5000)),
             )
-            await self.send_control("overlay.draw", {"items": [item.model_dump()], "replace": False})
+            await self.send_control("overlay.draw", {"items": [item.model_dump()], "replace": False, "edge_state": "guiding"})
             return {"ok": True, "source": grounded.source, "x": grounded.x, "y": grounded.y}
 
         if name == "overlay_arrow":
@@ -281,8 +421,8 @@ class ToolExecutor:
                     from_x, from_y = from_g.x, from_g.y
 
             if from_x is None or from_y is None:
-                from_x = max(40.0, to_g.x - 120.0)
-                from_y = max(40.0, to_g.y - 70.0)
+                from_x = max(40.0, to_g.x - 130.0)
+                from_y = max(40.0, to_g.y - 75.0)
 
             item = OverlayItem(
                 id=f"arrow_{uuid.uuid4().hex[:6]}",
@@ -292,18 +432,26 @@ class ToolExecutor:
                 to_x=to_g.x,
                 to_y=to_g.y,
                 label=args.get("label"),
+                step_number=args.get("step_number"),
                 color=args.get("color", "amber"),
-                ttl_ms=int(args.get("ttl_ms", 4500)),
+                ttl_ms=int(args.get("ttl_ms", 5000)),
             )
-            await self.send_control("overlay.draw", {"items": [item.model_dump()], "replace": False})
-            return {"ok": True}
+            await self.send_control("overlay.draw", {"items": [item.model_dump()], "replace": False, "edge_state": "guiding"})
+            return {"ok": True, "source": to_g.source}
 
-        # Desktop control tools require ACT mode
+        if name == "wait_ms":
+            ms = max(50, min(int(args.get("ms", 400)), 5000))
+            return await self._dispatch_action(
+                ActionCommand(action_id=f"act_{uuid.uuid4().hex[:8]}", kind="wait", ms=ms, verify_after=False),
+                epoch_id=epoch_id,
+            )
+
+        # Desktop mutation tools require ACT mode
         if self.state.mode != "act":
             return {
                 "ok": False,
                 "error": "blocked_in_guide_mode",
-                "hint": "Skywatch is in Guide mode. Use overlay_highlight / overlay_circle / overlay_arrow instead.",
+                "hint": "Skywatch is in Guide mode. Use overlay_spotlight / overlay_highlight / overlay_circle / overlay_arrow instead.",
             }
 
         if name == "click_target":
@@ -330,7 +478,6 @@ class ToolExecutor:
             if not approved:
                 return {"ok": False, "error": "user_declined_confirmation"}
 
-            # Show brief target highlight before clicking
             await self.send_control(
                 "overlay.draw",
                 {
@@ -344,22 +491,26 @@ class ToolExecutor:
                             h=grounded.rect.h,
                             label=grounded.matched_label,
                             color="sky",
-                            ttl_ms=1200,
+                            ttl_ms=1100,
                         ).model_dump()
                     ],
                     "replace": False,
+                    "edge_state": "acting",
                 },
             )
-            return await self._dispatch_action(
+            res = await self._dispatch_action(
                 ActionCommand(
                     action_id=f"act_{uuid.uuid4().hex[:8]}",
                     kind=kind,
                     x=grounded.x,
                     y=grounded.y,
                     preview_ms=self.state.pacing_preview_ms(),
+                    verify_after=True,
                 ),
                 epoch_id=epoch_id,
             )
+            res["source"] = grounded.source
+            return res
 
         if name == "type_text":
             text = str(args.get("text", ""))
@@ -384,6 +535,7 @@ class ToolExecutor:
                     action_id=f"act_{uuid.uuid4().hex[:8]}",
                     kind="type_text",
                     text=text,
+                    verify_after=True,
                 ),
                 epoch_id=epoch_id,
             )
@@ -393,6 +545,7 @@ class ToolExecutor:
                         action_id=f"act_{uuid.uuid4().hex[:8]}",
                         kind="hotkey",
                         keys=["return"],
+                        verify_after=True,
                     ),
                     epoch_id=epoch_id,
                 )
@@ -414,6 +567,7 @@ class ToolExecutor:
                     action_id=f"act_{uuid.uuid4().hex[:8]}",
                     kind="hotkey",
                     keys=keys,
+                    verify_after=True,
                 ),
                 epoch_id=epoch_id,
             )
@@ -445,31 +599,79 @@ class ToolExecutor:
                     y=y,
                     dx=dx,
                     dy=dy,
+                    verify_after=False,
                 ),
                 epoch_id=epoch_id,
             )
 
         if name == "open_app":
             app_name = str(args.get("app_name", ""))
-            return await self._dispatch_action(
+            res = await self._dispatch_action(
                 ActionCommand(
                     action_id=f"act_{uuid.uuid4().hex[:8]}",
                     kind="open_app",
                     app_name=app_name,
+                    verify_after=True,
+                ),
+                epoch_id=epoch_id,
+            )
+            res["source"] = "app"
+            return res
+
+        if name == "open_url":
+            url = str(args.get("url", ""))
+            approved = await self._enforce_safety(
+                kind="open_url",
+                url=url,
+                model_flagged=bool(args.get("requires_confirm", False)),
+                epoch_id=epoch_id,
+            )
+            if not approved:
+                return {"ok": False, "error": "user_declined_confirmation"}
+            res = await self._dispatch_action(
+                ActionCommand(
+                    action_id=f"act_{uuid.uuid4().hex[:8]}",
+                    kind="open_url",
+                    url=url,
+                    verify_after=True,
+                ),
+                epoch_id=epoch_id,
+            )
+            res["source"] = "url"
+            return res
+
+        if name == "clipboard_write":
+            return await self._dispatch_action(
+                ActionCommand(
+                    action_id=f"act_{uuid.uuid4().hex[:8]}",
+                    kind="clipboard_write",
+                    text=str(args.get("text", "")),
+                    verify_after=False,
                 ),
                 epoch_id=epoch_id,
             )
 
-        if name == "wait_ms":
-            ms = max(50, min(int(args.get("ms", 400)), 5000))
-            return await self._dispatch_action(
+        if name == "run_applescript":
+            script = str(args.get("script", ""))
+            approved = await self._enforce_safety(
+                kind="applescript",
+                script=script,
+                model_flagged=bool(args.get("requires_confirm", False)),
+                epoch_id=epoch_id,
+            )
+            if not approved:
+                return {"ok": False, "error": "user_declined_confirmation"}
+            res = await self._dispatch_action(
                 ActionCommand(
                     action_id=f"act_{uuid.uuid4().hex[:8]}",
-                    kind="wait",
-                    ms=ms,
+                    kind="applescript",
+                    script=script,
+                    verify_after=True,
                 ),
                 epoch_id=epoch_id,
             )
+            res["source"] = "applescript"
+            return res
 
         return {"ok": False, "error": f"unknown_tool:{name}"}
 
@@ -480,6 +682,8 @@ class ToolExecutor:
         target_rect: WireRect | None = None,
         text: str | None = None,
         keys: list[str] | None = None,
+        url: str | None = None,
+        script: str | None = None,
         model_flagged: bool = False,
         epoch_id: int = 0,
     ) -> bool:
@@ -488,6 +692,8 @@ class ToolExecutor:
             target_label=target_label,
             text=text,
             keys=keys,
+            url=url,
+            script=script,
             ax_snapshot=self.state.latest_ax,
             model_flagged=model_flagged,
             pacing=self.state.pacing,
@@ -512,9 +718,24 @@ class ToolExecutor:
         fut: asyncio.Future[bool] = loop.create_future()
         self.state.pending_confirms[confirm_id] = fut
         await self.send_control("confirm.request", req.model_dump())
+        await self.send_control(
+            "activity.event",
+            ActivityEvent(
+                id=f"ev_{uuid.uuid4().hex[:6]}",
+                role="safety",
+                title=decision.title,
+                detail=decision.action_summary,
+                badge="CONFIRM",
+            ).model_dump(),
+        )
 
         try:
             approved = await asyncio.wait_for(fut, timeout=120.0)
+            if self.audit:
+                self.audit.record(
+                    "safety_confirm",
+                    {"confirm_id": confirm_id, "summary": decision.action_summary, "approved": approved},
+                )
             return approved and self.state.is_epoch_current(epoch_id)
         except (TimeoutError, asyncio.CancelledError):
             self.state.pending_confirms.pop(confirm_id, None)
@@ -524,15 +745,43 @@ class ToolExecutor:
         if not self.state.is_epoch_current(epoch_id):
             return {"ok": False, "error": "stale_epoch"}
 
-        await self.send_control("hud.status", {"state": "acting", "message": f"Executing {cmd.kind}..."})
+        await self.send_control(
+            "hud.status",
+            {
+                "state": "acting",
+                "message": f"Executing {cmd.kind}...",
+                "metrics": self.state.metrics.to_dict(),
+            },
+        )
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self.state.pending_actions[cmd.action_id] = fut
         await self.send_control("action.execute", cmd.model_dump())
 
         try:
-            res = await asyncio.wait_for(fut, timeout=15.0)
-            return res
+            raw_res = await asyncio.wait_for(fut, timeout=15.0)
         except TimeoutError:
             self.state.pending_actions.pop(cmd.action_id, None)
             return {"ok": False, "error": "action_timeout"}
+
+        # Closed-loop post-action observation update
+        out: dict[str, Any] = {
+            "ok": bool(raw_res.get("ok", False)),
+            "error": raw_res.get("error"),
+            "ui_changed": bool(raw_res.get("ui_changed", False)),
+        }
+        if raw_res.get("output") is not None:
+            out["output"] = raw_res["output"]
+
+        post_ax_raw = raw_res.get("post_ax")
+        if isinstance(post_ax_raw, dict):
+            try:
+                post_ax = AXWindowSnapshot.model_validate(post_ax_raw)
+                self.state.latest_ax = post_ax
+                out["active_app"] = post_ax.app_name
+                out["window_title"] = post_ax.window_title
+                out["element_count"] = len(post_ax.elements)
+            except Exception as exc:
+                logger.debug("Failed to parse post_ax snapshot: %s", exc)
+
+        return out

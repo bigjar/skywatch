@@ -23,6 +23,14 @@ HIGH_RISK_TEXT_PATTERNS = [
     r"\bdrop\s+(table|database)\b",
 ]
 
+HIGH_RISK_APPLESCRIPT_PATTERNS = [
+    r"\bdo\s+shell\s+script\b",
+    r"\bdelete\b",
+    r"\bempty\s+trash\b",
+    r"\bsend\b",
+    r"\bkeystroke\b",
+]
+
 MEDIUM_RISK_HOTKEYS = {
     frozenset({"cmd", "q"}),
     frozenset({"cmd", "w"}),
@@ -30,7 +38,17 @@ MEDIUM_RISK_HOTKEYS = {
     frozenset({"cmd", "delete"}),
 }
 
-SEND_APPS = {"mail", "messages", "slack", "discord", "wechat", "telegram", "whatsapp", "feishu", "lark"}
+SEND_APPS = {
+    "mail",
+    "messages",
+    "slack",
+    "discord",
+    "wechat",
+    "telegram",
+    "whatsapp",
+    "feishu",
+    "lark",
+}
 
 
 @dataclass
@@ -47,14 +65,40 @@ def evaluate_action_safety(
     target_label: str | None = None,
     text: str | None = None,
     keys: list[str] | None = None,
+    url: str | None = None,
+    script: str | None = None,
     ax_snapshot: AXWindowSnapshot | None = None,
     model_flagged: bool = False,
     pacing: str = "balanced",
 ) -> SafetyDecision:
     app_name = (ax_snapshot.app_name if ax_snapshot else "").lower()
-    summary = _build_summary(kind, target_label, text, keys)
+    summary = _build_summary(kind, target_label, text, keys, url, script)
 
-    # 1. Dangerous terminal / SQL text injection
+    # 1. Dangerous AppleScript inspection
+    if kind == "applescript" and script:
+        for pat in HIGH_RISK_APPLESCRIPT_PATTERNS:
+            if re.search(pat, script, flags=re.IGNORECASE):
+                return SafetyDecision(
+                    risk="high",
+                    requires_confirm=True,
+                    title="Confirm AppleScript Execution",
+                    reason="This AppleScript executes shell commands, modifies files, or sends data.",
+                    action_summary=summary,
+                )
+
+    # 2. Non-web URL scheme protection
+    if kind == "open_url" and url:
+        lower_url = url.strip().lower()
+        if not lower_url.startswith(("https://", "http://")):
+            return SafetyDecision(
+                risk="high",
+                requires_confirm=True,
+                title="Confirm External URL Scheme",
+                reason="Opening a non-HTTP(S) URL scheme can trigger local system handlers.",
+                action_summary=summary,
+            )
+
+    # 3. Dangerous terminal / SQL text injection
     if kind == "type_text" and text:
         for pat in HIGH_RISK_TEXT_PATTERNS:
             if re.search(pat, text, flags=re.IGNORECASE):
@@ -66,7 +110,7 @@ def evaluate_action_safety(
                     action_summary=summary,
                 )
 
-    # 2. High-risk target clicks (delete, send, pay, publish)
+    # 4. High-risk target clicks (delete, send, pay, publish)
     if kind in {"click", "double_click"} and target_label:
         for pat in HIGH_RISK_TARGET_PATTERNS:
             if re.search(pat, target_label, flags=re.IGNORECASE):
@@ -78,20 +122,20 @@ def evaluate_action_safety(
                     action_summary=summary,
                 )
 
-    # 3. High-risk hotkeys (send message in chat/mail or delete in Finder)
+    # 5. High-risk hotkeys (send message in chat/mail or delete/quit)
     if kind == "hotkey" and keys:
         norm = frozenset(k.lower().strip() for k in keys)
         if (
             norm in {frozenset({"cmd", "return"}), frozenset({"cmd", "enter"})}
             and any(app in app_name for app in SEND_APPS)
         ):
-                return SafetyDecision(
-                    risk="high",
-                    requires_confirm=True,
-                    title="Confirm Sending Message",
-                    reason=f"Shortcut Cmd+Return in {ax_snapshot.app_name if ax_snapshot else 'app'} may send an external message.",
-                    action_summary=summary,
-                )
+            return SafetyDecision(
+                risk="high",
+                requires_confirm=True,
+                title="Confirm Sending Message",
+                reason=f"Shortcut Cmd+Return in {ax_snapshot.app_name if ax_snapshot else 'app'} may send an external message.",
+                action_summary=summary,
+            )
         if norm in MEDIUM_RISK_HOTKEYS:
             return SafetyDecision(
                 risk="medium",
@@ -101,7 +145,7 @@ def evaluate_action_safety(
                 action_summary=summary,
             )
 
-    # 4. Model explicitly requested confirmation
+    # 6. Model explicitly requested confirmation
     if model_flagged:
         return SafetyDecision(
             risk="medium",
@@ -125,12 +169,18 @@ def _build_summary(
     target_label: str | None,
     text: str | None,
     keys: list[str] | None,
+    url: str | None = None,
+    script: str | None = None,
 ) -> str:
     if kind == "type_text":
         preview = (text or "")[:80]
         return f'type_text("{preview}")'
     if kind == "hotkey":
         return f"hotkey({'+'.join(keys or [])})"
+    if kind == "open_url":
+        return f"open_url({(url or '')[:80]})"
+    if kind == "applescript":
+        return f"applescript({(script or '')[:90]})"
     if target_label:
         return f"{kind} -> {target_label}"
     return kind

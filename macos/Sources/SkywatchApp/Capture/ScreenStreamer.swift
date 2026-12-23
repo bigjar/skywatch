@@ -16,7 +16,25 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayRect: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
     private var isRunning = false
 
+    private(set) var blockedBundleIDs: Set<String> = [
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.apple.keychainaccess",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc"
+    ]
+
     var onFrameJPEG: ((Data) -> Void)?
+
+    func updateBlockedApps(_ bundleIDs: [String]) async {
+        let next = Set(bundleIDs)
+        guard next != blockedBundleIDs else { return }
+        blockedBundleIDs = next
+        if isRunning {
+            await stop()
+            await start()
+        }
+    }
 
     func start() async {
         guard !isRunning else { return }
@@ -35,10 +53,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
             displayRect = CGRect(x: 0, y: 0, width: CGFloat(display.width), height: CGFloat(display.height))
 
-            // Exclude our entire process (Overlay + HUD + ConfirmSheet) so the AI never sees its own annotations!
+            // Exclude Skywatch's own overlay/HUD AND user-configured privacy-blocked apps!
             let myPid = ProcessInfo.processInfo.processIdentifier
-            let selfApps = content.applications.filter { $0.processID == myPid }
-            let filter = SCContentFilter(display: display, excludingApplications: selfApps, exceptingWindows: [])
+            let excludedApps = content.applications.filter { app in
+                app.processID == myPid || blockedBundleIDs.contains(app.bundleIdentifier)
+            }
+            let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
 
             let maxWidth: Int = 1280
             let aspect = Double(display.height) / max(1.0, Double(display.width))
@@ -59,7 +79,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             self.stream = scStream
             self.isRunning = true
             self.lastLumaGrid = nil
-            NSLog("[Skywatch][Capture] ScreenCaptureKit started (\(targetW)x\(targetH), self-excluded).")
+            NSLog("[Skywatch][Capture] ScreenCaptureKit started (\(targetW)x\(targetH), excluded \(excludedApps.count) apps).")
         } catch {
             NSLog("[Skywatch][Capture] Failed to start ScreenCaptureKit: \(error.localizedDescription)")
         }
@@ -75,55 +95,76 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         lastLumaGrid = nil
     }
 
-    /// Captures a 1:1 high-resolution full-screen or ROI image on demand for L2 precision grounding.
+    /// Captures a 1:1 high-resolution full-screen or ROI image on demand (multi-display aware) for L2 SoM/Vision grounding.
     func captureHDFrame(requestId: String, roi: WireRect?) async -> (HDFrameMetadata, Data)? {
         guard PermissionManager.hasScreenRecording() else { return nil }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let mainDisplayID = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
+            let displaysInfo: [(descriptor: DisplayDescriptor, cgRect: CGRect)] = await MainActor.run {
+                DisplayTopology.allDisplays().map { ($0.descriptor, $0.cgRect) }
+            }
+
+            // Pick display containing ROI center, or fall back to primary display
+            let chosenInfo: (descriptor: DisplayDescriptor, cgRect: CGRect)?
+            if let roi {
+                let center = CGPoint(x: roi.x + roi.w / 2, y: roi.y + roi.h / 2)
+                chosenInfo = displaysInfo.first(where: { $0.cgRect.contains(center) }) ?? displaysInfo.first(where: { $0.descriptor.isPrimary }) ?? displaysInfo.first
+            } else {
+                chosenInfo = displaysInfo.first(where: { $0.descriptor.isPrimary }) ?? displaysInfo.first
+            }
+
+            let targetDisplayID = chosenInfo?.descriptor.id ?? CGMainDisplayID()
+            guard let display = content.displays.first(where: { $0.displayID == targetDisplayID }) ?? content.displays.first else {
                 return nil
             }
-            let myPid = ProcessInfo.processInfo.processIdentifier
-            let selfApps = content.applications.filter { $0.processID == myPid }
-            let filter = SCContentFilter(display: display, excludingApplications: selfApps, exceptingWindows: [])
 
-            let scale = await MainActor.run { NSScreen.main?.backingScaleFactor ?? 2.0 }
-            let logicalRect = CGRect(x: 0, y: 0, width: CGFloat(display.width), height: CGFloat(display.height))
+            let myPid = ProcessInfo.processInfo.processIdentifier
+            let excludedApps = content.applications.filter { app in
+                app.processID == myPid || blockedBundleIDs.contains(app.bundleIdentifier)
+            }
+            let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+
+            let scale = CGFloat(chosenInfo?.descriptor.scale ?? 2.0)
+            let globalDisplayRect = chosenInfo?.cgRect ?? CGRect(x: 0, y: 0, width: CGFloat(display.width), height: CGFloat(display.height))
 
             let config = SCStreamConfiguration()
             config.showsCursor = true
 
-            var captureLogicalRect = logicalRect
+            var captureGlobalRect = globalDisplayRect
             if let roi {
-                let requested = roi.cgRect.intersection(logicalRect)
-                if !requested.isNull && requested.width >= 32 && requested.height >= 32 {
-                    captureLogicalRect = requested
-                    config.sourceRect = requested
-                    config.width = Int(requested.width * scale)
-                    config.height = Int(requested.height * scale)
+                let intersected = roi.cgRect.intersection(globalDisplayRect)
+                if !intersected.isNull && intersected.width >= 32 && intersected.height >= 32 {
+                    captureGlobalRect = intersected
+                    // sourceRect is in display-local coordinates
+                    config.sourceRect = CGRect(
+                        x: intersected.origin.x - globalDisplayRect.origin.x,
+                        y: intersected.origin.y - globalDisplayRect.origin.y,
+                        width: intersected.width,
+                        height: intersected.height
+                    )
+                    config.width = Int(intersected.width * scale)
+                    config.height = Int(intersected.height * scale)
                 } else {
-                    config.width = Int(logicalRect.width * scale)
-                    config.height = Int(logicalRect.height * scale)
+                    let factor = min(scale, 1920.0 / max(1, globalDisplayRect.width))
+                    config.width = Int(globalDisplayRect.width * factor)
+                    config.height = Int(globalDisplayRect.height * factor)
                 }
             } else {
-                // Full screen HD capped cleanly at 1920px wide for fast VLM grounding
-                let maxHDWidth: CGFloat = 1920
-                let factor = min(scale, maxHDWidth / max(1, logicalRect.width))
-                config.width = Int(logicalRect.width * factor)
-                config.height = Int(logicalRect.height * factor)
+                let factor = min(scale, 1920.0 / max(1, globalDisplayRect.width))
+                config.width = Int(globalDisplayRect.width * factor)
+                config.height = Int(globalDisplayRect.height * factor)
             }
 
             let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            let redacted = SecureMasker.redact(cgImage: cgImg, captureRect: captureLogicalRect)
-            guard let jpeg = encodeJPEG(redacted, quality: 0.85) else { return nil }
+            let redacted = SecureMasker.redact(cgImage: cgImg, captureRect: captureGlobalRect)
+            guard let jpeg = encodeJPEG(redacted, quality: 0.86) else { return nil }
 
             let meta = HDFrameMetadata(
                 requestId: requestId,
-                originX: Double(captureLogicalRect.origin.x),
-                originY: Double(captureLogicalRect.origin.y),
-                logicalW: Double(captureLogicalRect.width),
-                logicalH: Double(captureLogicalRect.height)
+                originX: Double(captureGlobalRect.origin.x),
+                originY: Double(captureGlobalRect.origin.y),
+                logicalW: Double(captureGlobalRect.width),
+                logicalH: Double(captureGlobalRect.height)
             )
             return (meta, jpeg)
         } catch {
@@ -145,7 +186,6 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        // Frame-diff throttle: skip sending when display is static (except 10s heartbeat)
         let grid = computeLumaGrid(cgImg)
         let now = Date()
         let elapsed = now.timeIntervalSince(lastSentTime)

@@ -52,5 +52,10 @@ class LiveProvider(ABC):
         jpeg: bytes,
         target: str,
         meta: HDFrameMetadata,
-    ) -> WireRect | None:
+        som_legend: str = "",
+    ) -> tuple[int | None, WireRect | None]:
+        ...
+
+    @abstractmethod
+    async def generate_plan(self, prompt: str, jpeg: bytes | None = None) -> str:
         ...

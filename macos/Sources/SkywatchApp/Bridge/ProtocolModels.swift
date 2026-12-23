@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-// MARK: - Wire Protocol Models
+// MARK: - Enums & Shared Geometry
 
 enum AgentProvider: String, Codable, CaseIterable, Identifiable {
     case gemini
@@ -12,6 +12,13 @@ enum AgentProvider: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .gemini: return "Gemini Live"
         case .openai: return "OpenAI Realtime"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .gemini: return "Gemini"
+        case .openai: return "OpenAI"
         }
     }
 }
@@ -45,8 +52,8 @@ enum ActionPacing: String, Codable, CaseIterable, Identifiable {
 
     var previewDelayMs: Int {
         switch self {
-        case .deliberate: return 400
-        case .balanced: return 150
+        case .deliberate: return 380
+        case .balanced: return 140
         case .fast: return 0
         }
     }
@@ -77,10 +84,25 @@ struct WireRect: Codable, Equatable {
     }
 }
 
-struct ScreenGeometry: Codable {
+struct ScreenGeometry: Codable, Equatable {
     var width: Double
     var height: Double
     var scale: Double
+}
+
+struct DisplayDescriptor: Codable, Equatable {
+    var id: UInt32
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var scale: Double
+    var isPrimary: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, x, y, width, height, scale
+        case isPrimary = "is_primary"
+    }
 }
 
 struct WireEnvelope<T: Codable>: Codable {
@@ -109,17 +131,32 @@ struct GenericEnvelope: Codable {
     }
 }
 
+struct EmptyPayload: Codable {}
+
 // MARK: - Outbound Payloads (Swift -> Brain)
 
 struct SessionHelloPayload: Codable {
     var screen: ScreenGeometry
+    var displays: [DisplayDescriptor]
     var provider: String
     var mode: String
     var pacing: String
+    var plannerEnabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case screen, displays, provider, mode, pacing
+        case plannerEnabled = "planner_enabled"
+    }
 }
 
 struct UserTextPayload: Codable {
     var text: String
+    var usePlanner: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case usePlanner = "use_planner"
+    }
 }
 
 struct UserInterruptPayload: Codable {
@@ -132,15 +169,41 @@ struct UIConfigPayload: Codable {
     var pacing: String
     var micEnabled: Bool
     var screenEnabled: Bool
+    var plannerEnabled: Bool
 
     enum CodingKeys: String, CodingKey {
         case provider, mode, pacing
         case micEnabled = "mic_enabled"
         case screenEnabled = "screen_enabled"
+        case plannerEnabled = "planner_enabled"
     }
 }
 
-struct AXElementNode: Codable {
+struct SettingsUpdatePayload: Codable {
+    var geminiApiKey: String?
+    var openaiApiKey: String?
+    var defaultProvider: String?
+    var geminiLiveModel: String?
+    var geminiVisionModel: String?
+    var openaiRealtimeModel: String?
+    var openaiVisionModel: String?
+    var plannerEnabled: Bool?
+    var privacyBlockedApps: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case geminiApiKey = "gemini_api_key"
+        case openaiApiKey = "openai_api_key"
+        case defaultProvider = "default_provider"
+        case geminiLiveModel = "gemini_live_model"
+        case geminiVisionModel = "gemini_vision_model"
+        case openaiRealtimeModel = "openai_realtime_model"
+        case openaiVisionModel = "openai_vision_model"
+        case plannerEnabled = "planner_enabled"
+        case privacyBlockedApps = "privacy_blocked_apps"
+    }
+}
+
+struct AXElementNode: Codable, Equatable {
     var id: String
     var role: String
     var subrole: String?
@@ -151,7 +214,7 @@ struct AXElementNode: Codable {
     var enabled: Bool
 }
 
-struct AXWindowSnapshot: Codable {
+struct AXWindowSnapshot: Codable, Equatable {
     var appName: String
     var bundleId: String
     var windowTitle: String
@@ -171,11 +234,15 @@ struct ActionResultPayload: Codable {
     var actionId: String
     var ok: Bool
     var error: String?
+    var uiChanged: Bool?
+    var output: String?
+    var postAx: AXWindowSnapshot?
 
     enum CodingKeys: String, CodingKey {
+        case ok, error, output
         case actionId = "action_id"
-        case ok
-        case error
+        case uiChanged = "ui_changed"
+        case postAx = "post_ax"
     }
 }
 
@@ -195,11 +262,62 @@ struct SessionReadyPayload: Codable {
     var provider: String
     var availableProviders: [String]
     var model: String
+    var hasGeminiKey: Bool?
+    var hasOpenaiKey: Bool?
+    var plannerEnabled: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case provider
+        case provider, model
         case availableProviders = "available_providers"
-        case model
+        case hasGeminiKey = "has_gemini_key"
+        case hasOpenaiKey = "has_openai_key"
+        case plannerEnabled = "planner_enabled"
+    }
+}
+
+struct SettingsStatePayload: Codable {
+    var hasGeminiKey: Bool
+    var hasOpenaiKey: Bool
+    var geminiKeyHint: String
+    var openaiKeyHint: String
+    var defaultProvider: String
+    var geminiLiveModel: String
+    var geminiVisionModel: String
+    var openaiRealtimeModel: String
+    var openaiVisionModel: String
+    var plannerEnabled: Bool
+    var privacyBlockedApps: [String]
+    var auditLogPath: String
+
+    enum CodingKeys: String, CodingKey {
+        case hasGeminiKey = "has_gemini_key"
+        case hasOpenaiKey = "has_openai_key"
+        case geminiKeyHint = "gemini_key_hint"
+        case openaiKeyHint = "openai_key_hint"
+        case defaultProvider = "default_provider"
+        case geminiLiveModel = "gemini_live_model"
+        case geminiVisionModel = "gemini_vision_model"
+        case openaiRealtimeModel = "openai_realtime_model"
+        case openaiVisionModel = "openai_vision_model"
+        case plannerEnabled = "planner_enabled"
+        case privacyBlockedApps = "privacy_blocked_apps"
+        case auditLogPath = "audit_log_path"
+    }
+}
+
+struct SessionMetrics: Codable, Equatable {
+    var axHits: Int
+    var somHits: Int
+    var visionHits: Int
+    var framesSent: Int
+    var actionsOk: Int
+
+    enum CodingKeys: String, CodingKey {
+        case axHits = "ax_hits"
+        case somHits = "som_hits"
+        case visionHits = "vision_hits"
+        case framesSent = "frames_sent"
+        case actionsOk = "actions_ok"
     }
 }
 
@@ -209,13 +327,46 @@ struct HudStatusPayload: Codable {
     var transcript: String?
     var agentText: String?
     var latencyMs: Int?
+    var metrics: SessionMetrics?
 
     enum CodingKeys: String, CodingKey {
-        case state
-        case message
-        case transcript
+        case state, message, transcript, metrics
         case agentText = "agent_text"
         case latencyMs = "latency_ms"
+    }
+}
+
+struct PlanStepItem: Codable, Identifiable, Equatable {
+    var id: String
+    var title: String
+    var status: String // pending | in_progress | done | failed | skipped
+    var detail: String?
+    var source: String?
+}
+
+struct PlanUpdatePayload: Codable, Equatable {
+    var planId: String
+    var goal: String
+    var status: String // running | done | failed | cancelled
+    var steps: [PlanStepItem]
+
+    enum CodingKeys: String, CodingKey {
+        case goal, status, steps
+        case planId = "plan_id"
+    }
+}
+
+struct ActivityEventPayload: Codable, Identifiable, Equatable {
+    var id: String
+    var tsMs: Int64
+    var role: String // user | agent | tool | safety | system
+    var title: String
+    var detail: String?
+    var badge: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, title, detail, badge
+        case tsMs = "ts_ms"
     }
 }
 
@@ -226,6 +377,7 @@ enum OverlayKind: String, Codable {
     case cursor
     case ripple
     case badge
+    case spotlight
 }
 
 enum OverlayColor: String, Codable {
@@ -245,6 +397,7 @@ struct OverlayItem: Codable, Identifiable, Equatable {
     var toX: Double?
     var toY: Double?
     var label: String?
+    var stepNumber: Int?
     var color: OverlayColor?
     var ttlMs: Int?
 
@@ -252,6 +405,7 @@ struct OverlayItem: Codable, Identifiable, Equatable {
         case id, kind, x, y, w, h, label, color
         case toX = "to_x"
         case toY = "to_y"
+        case stepNumber = "step_number"
         case ttlMs = "ttl_ms"
     }
 }
@@ -259,6 +413,12 @@ struct OverlayItem: Codable, Identifiable, Equatable {
 struct OverlayDrawPayload: Codable {
     var items: [OverlayItem]
     var replace: Bool?
+    var edgeState: String?
+
+    enum CodingKeys: String, CodingKey {
+        case items, replace
+        case edgeState = "edge_state"
+    }
 }
 
 struct OverlayClearPayload: Codable {
@@ -277,16 +437,20 @@ struct ActionCommandPayload: Codable {
     var text: String?
     var keys: [String]?
     var appName: String?
+    var url: String?
+    var script: String?
     var ms: Int?
     var previewMs: Int?
+    var verifyAfter: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case kind, x, y, dx, dy, text, keys, ms
+        case kind, x, y, dx, dy, text, keys, url, script, ms
         case actionId = "action_id"
         case toX = "to_x"
         case toY = "to_y"
         case appName = "app_name"
         case previewMs = "preview_ms"
+        case verifyAfter = "verify_after"
     }
 }
 

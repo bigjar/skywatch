@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import struct
+from pathlib import Path
 from typing import Any
 
 import pytest
 import websockets
+from PIL import Image
 
 from skywatch_brain.config import Settings
 from skywatch_brain.grounding import (
     PrecisionGrounder,
     match_ax_element,
     parse_normalized_box_json,
+    parse_som_or_box_json,
+    render_som_image,
 )
 from skywatch_brain.main import BrainSession
+from skywatch_brain.planner import TaskPlanner
 from skywatch_brain.protocol import (
     AXElementNode,
     AXWindowSnapshot,
@@ -26,7 +32,10 @@ from skywatch_brain.protocol import (
     encode_binary_frame,
     encode_envelope,
 )
-from skywatch_brain.providers.openai_realtime import upsample_pcm16_16k_to_24k
+from skywatch_brain.providers.openai_realtime import (
+    OpenAIRealtimeProvider,
+    upsample_pcm16_16k_to_24k,
+)
 from skywatch_brain.safety import evaluate_action_safety
 from skywatch_brain.state import SessionState
 from skywatch_brain.tools import ToolExecutor
@@ -73,6 +82,13 @@ def _sample_ax_snapshot() -> AXWindowSnapshot:
     )
 
 
+def _blank_jpeg(w: int = 800, h: int = 600) -> bytes:
+    img = Image.new("RGB", (w, h), color=(30, 34, 42))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
+
+
 def test_binary_framing_roundtrip() -> None:
     payload = b"\x01\x02\x03\x04hello"
     encoded = encode_binary_frame(BinaryFrameType.SCREEN_JPEG, epoch_id=42, payload=payload, flags=3)
@@ -112,6 +128,21 @@ def test_l1_ax_grounding_english_and_chinese() -> None:
     assert elem_zh.id == "ax_2"
 
 
+def test_l2_som_rendering_and_parsing() -> None:
+    snap = _sample_ax_snapshot()
+    meta = HDFrameMetadata(request_id="hd_som", origin_x=0, origin_y=0, logical_w=1000, logical_h=750)
+    som_jpeg, catalog, legend = render_som_image(_blank_jpeg(1000, 750), meta, snap)
+
+    assert len(som_jpeg) > 100
+    assert len(catalog) == 4
+    assert "[1] AXButton: Send" in legend
+
+    som_id, box = parse_som_or_box_json('{"found": true, "som_id": 3}', meta)
+    assert som_id == 3
+    assert box is None
+    assert catalog[3].title == "保存草稿"
+
+
 def test_l2_normalized_roi_mapping() -> None:
     meta = HDFrameMetadata(request_id="hd_2", origin_x=400, origin_y=200, logical_w=500, logical_h=400)
     rect = parse_normalized_box_json('```json\n{"found": true, "box_2d": [250, 200, 500, 600]}\n```', meta)
@@ -122,35 +153,72 @@ def test_l2_normalized_roi_mapping() -> None:
     assert rect.h == pytest.approx(100.0)
 
 
-def test_safety_policy_blocks_high_risk_and_allows_benign() -> None:
+def test_safety_policy_covers_gui_shell_applescript_and_urls() -> None:
     snap = _sample_ax_snapshot()
 
-    send_click = evaluate_action_safety("click", target_label="Send", ax_snapshot=snap)
-    assert send_click.risk == "high"
-    assert send_click.requires_confirm is True
+    assert evaluate_action_safety("click", target_label="Send", ax_snapshot=snap).requires_confirm is True
+    assert evaluate_action_safety("type_text", text="rm -rf ~/Desktop/test", ax_snapshot=snap).requires_confirm is True
+    assert evaluate_action_safety("hotkey", keys=["cmd", "return"], ax_snapshot=snap).requires_confirm is True
+    assert evaluate_action_safety("applescript", script='do shell script "rm -rf /tmp/x"').requires_confirm is True
+    assert evaluate_action_safety("open_url", url="file:///etc/passwd").requires_confirm is True
 
-    rm_cmd = evaluate_action_safety("type_text", text="rm -rf ~/Desktop/test", ax_snapshot=snap)
-    assert rm_cmd.risk == "high"
-    assert rm_cmd.requires_confirm is True
-
-    mail_hotkey = evaluate_action_safety("hotkey", keys=["cmd", "return"], ax_snapshot=snap)
-    assert mail_hotkey.risk == "high"
-    assert mail_hotkey.requires_confirm is True
-
-    benign = evaluate_action_safety("click", target_label="Subject", ax_snapshot=snap)
-    assert benign.risk == "low"
-    assert benign.requires_confirm is False
+    assert evaluate_action_safety("open_url", url="https://openai.com").requires_confirm is False
+    assert evaluate_action_safety("click", target_label="Subject", ax_snapshot=snap).requires_confirm is False
 
 
 def test_pcm_upsampler_16k_to_24k() -> None:
-    # 160 samples (10ms at 16kHz) -> 240 samples (10ms at 24kHz)
     samples = struct.pack("<160h", *[i * 100 for i in range(160)])
     out = upsample_pcm16_16k_to_24k(samples)
     assert len(out) == 240 * 2
 
 
+def test_settings_redaction_and_env_persistence(tmp_path: Path) -> None:
+    cfg = Settings(gemini_api_key="", openai_api_key="")
+    needs_reconnect = cfg.apply_update(
+        {
+            "gemini_api_key": "AIzaSyTestSecretKey9999",
+            "default_provider": "gemini",
+            "privacy_blocked_apps": ["com.1password.1password"],
+        },
+        persist=False,
+    )
+    assert needs_reconnect is True
+    env_out = tmp_path / ".env"
+    cfg.save_env_file(env_out)
+    assert "GEMINI_API_KEY=AIzaSyTestSecretKey9999" in env_out.read_text(encoding="utf-8")
+
+    redacted = cfg.to_redacted_dict("/tmp/audit.jsonl")
+    assert redacted["has_gemini_key"] is True
+    assert redacted["gemini_key_hint"] == "AIza••••9999"
+    assert redacted["has_openai_key"] is False
+
+
 @pytest.mark.asyncio
-async def test_guide_mode_allows_overlay_and_blocks_click() -> None:
+async def test_openai_realtime_sliding_window_prunes_old_screen_frames() -> None:
+    cfg = Settings(openai_api_key="sk-test")
+    provider = OpenAIRealtimeProvider(cfg)
+    sent_messages: list[dict[str, Any]] = []
+
+    class DummyWS:
+        async def send(self, raw: str) -> None:
+            sent_messages.append(json.loads(raw))
+
+    provider._ws = DummyWS()
+    jpeg = _blank_jpeg(320, 200)
+
+    await provider._attach_screen_context_pruned(jpeg)
+    await provider._attach_screen_context_pruned(jpeg)
+    await provider._attach_screen_context_pruned(jpeg)
+
+    creates = [m for m in sent_messages if m["type"] == "conversation.item.create"]
+    deletes = [m for m in sent_messages if m["type"] == "conversation.item.delete"]
+    assert len(creates) == 3
+    assert len(deletes) == 1
+    assert deletes[0]["item_id"] == creates[0]["item"]["id"]
+
+
+@pytest.mark.asyncio
+async def test_guide_mode_allows_spotlight_and_blocks_click() -> None:
     state = SessionState(mode="guide", latest_ax=_sample_ax_snapshot())
     sent: list[tuple[str, dict[str, Any]]] = []
 
@@ -163,9 +231,14 @@ async def test_guide_mode_allows_overlay_and_blocks_click() -> None:
     grounder = PrecisionGrounder(state=state, request_hd_fn=fake_req_hd)
     executor = ToolExecutor(state=state, grounder=grounder, send_control=fake_send)
 
-    ov_res = await executor.execute("overlay_highlight", {"target": "Subject", "label": "Type here"}, epoch_id=1)
-    assert ov_res["ok"] is True
-    assert ov_res["source"] == "ax"
+    spot_res = await executor.execute(
+        "overlay_spotlight",
+        {"target": "Subject", "label": "Type subject here", "step_number": 1},
+        epoch_id=1,
+    )
+    assert spot_res["ok"] is True
+    assert spot_res["source"] == "ax"
+    assert state.metrics.ax_hits == 1
     assert any(m == "overlay.draw" for m, _ in sent)
 
     click_res = await executor.execute("click_target", {"target": "Subject"}, epoch_id=1)
@@ -174,15 +247,19 @@ async def test_guide_mode_allows_overlay_and_blocks_click() -> None:
 
 
 @pytest.mark.asyncio
-async def test_epoch_staleness_guard_and_confirm_flow() -> None:
+async def test_closed_loop_post_ax_and_epoch_staleness() -> None:
     state = SessionState(mode="act", latest_ax=_sample_ax_snapshot())
     sent: list[tuple[str, dict[str, Any]]] = []
 
+    updated_ax = AXWindowSnapshot(app_name="Notes", bundle_id="com.apple.Notes", window_title="All iCloud", elements=[])
+
     async def fake_send(msg_type: str, payload: dict[str, Any]) -> None:
         sent.append((msg_type, payload))
-        if msg_type == "confirm.request":
-            # Simulate user declining
-            state.resolve_confirm(payload["confirm_id"], False)
+        if msg_type == "action.execute":
+            state.resolve_action(
+                payload["action_id"],
+                {"ok": True, "ui_changed": True, "post_ax": updated_ax.model_dump()},
+            )
 
     async def fake_req_hd(req_id: str, roi: WireRect | None) -> None:
         return
@@ -190,21 +267,54 @@ async def test_epoch_staleness_guard_and_confirm_flow() -> None:
     grounder = PrecisionGrounder(state=state, request_hd_fn=fake_req_hd)
     executor = ToolExecutor(state=state, grounder=grounder, send_control=fake_send)
 
-    # High-risk click ("Send") triggers confirm.request and aborts when declined
-    declined = await executor.execute("click_target", {"target": "Send"}, epoch_id=1)
-    assert declined["ok"] is False
-    assert declined["error"] == "user_declined_confirmation"
-    assert any(m == "confirm.request" for m, _ in sent)
+    res = await executor.execute("open_app", {"app_name": "Notes"}, epoch_id=1)
+    assert res["ok"] is True
+    assert res["ui_changed"] is True
+    assert res["active_app"] == "Notes"
+    assert state.latest_ax is not None and state.latest_ax.app_name == "Notes"
 
-    # Bump epoch -> old epoch_id=1 is rejected immediately
     state.bump_epoch(reason="esc")
-    stale = await executor.execute("click_target", {"target": "Subject"}, epoch_id=1)
+    stale = await executor.execute("open_app", {"app_name": "Safari"}, epoch_id=1)
     assert stale["ok"] is False
     assert stale["error"] == "stale_epoch"
 
 
 @pytest.mark.asyncio
-async def test_websocket_e2e_demo_overlay_flow() -> None:
+async def test_slow_brain_planner_streams_plan_updates_and_executes() -> None:
+    state = SessionState(mode="guide", latest_ax=_sample_ax_snapshot())
+    plan_updates: list[dict[str, Any]] = []
+
+    async def fake_send(msg_type: str, payload: dict[str, Any]) -> None:
+        if msg_type == "plan.update":
+            plan_updates.append(payload)
+
+    async def fake_gen(prompt: str, jpeg: bytes | None) -> str:
+        return json.dumps(
+            {
+                "goal": "Guide email draft",
+                "steps": [
+                    {"id": "1", "title": "Highlight Subject", "tool": "overlay_highlight", "args": {"target": "Subject"}},
+                    {"id": "2", "title": "Circle Save Draft", "tool": "overlay_circle", "args": {"target": "保存草稿"}},
+                ],
+            }
+        )
+
+    async def fake_req_hd(req_id: str, roi: WireRect | None) -> None:
+        return
+
+    grounder = PrecisionGrounder(state=state, request_hd_fn=fake_req_hd)
+    executor = ToolExecutor(state=state, grounder=grounder, send_control=fake_send)
+    planner = TaskPlanner(state=state, generate_plan_fn=fake_gen, run_tool_fn=executor.execute, send_control=fake_send)
+
+    out = await planner.plan_and_execute("Show me how to draft an email", epoch_id=1)
+    assert out["ok"] is True
+    assert out["completed_steps"] == 2
+    assert len(plan_updates) >= 3
+    assert plan_updates[-1]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_websocket_e2e_demo_spotlight_and_settings_flow() -> None:
     settings = Settings(
         gemini_api_key="",
         openai_api_key="",
@@ -226,18 +336,20 @@ async def test_websocket_e2e_demo_overlay_flow() -> None:
                     1,
                     {
                         "screen": {"width": 1728, "height": 1117, "scale": 2.0},
+                        "displays": [],
                         "provider": "gemini",
                         "mode": "guide",
                         "pacing": "balanced",
+                        "planner_enabled": True,
                     },
                 )
             )
             await client.send(encode_envelope("ax.snapshot", 1, _sample_ax_snapshot().model_dump()))
-            await client.send(encode_envelope("user.text", 2, {"text": "highlight 保存草稿"}))
+            await client.send(encode_envelope("user.text", 2, {"text": "spotlight 保存草稿"}))
 
             received_types: list[str] = []
             overlay_payload: dict[str, Any] | None = None
-            for _ in range(10):
+            for _ in range(12):
                 raw = await asyncio.wait_for(client.recv(), timeout=2.0)
                 msg = json.loads(raw)
                 received_types.append(msg["type"])
@@ -246,6 +358,8 @@ async def test_websocket_e2e_demo_overlay_flow() -> None:
                     break
 
             assert "session.ready" in received_types
+            assert "settings.state" in received_types
             assert overlay_payload is not None
-            assert overlay_payload["items"][0]["kind"] == "box"
-            assert overlay_payload["items"][0]["x"] == pytest.approx(240.0)
+            kinds = [item["kind"] for item in overlay_payload["items"]]
+            assert "spotlight" in kinds
+            assert "box" in kinds

@@ -4,22 +4,44 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
-from .protocol import AXWindowSnapshot, HDFrameMetadata, ScreenGeometry
+from .protocol import AXWindowSnapshot, DisplayDescriptor, HDFrameMetadata, ScreenGeometry
+
+
+@dataclass
+class SessionMetrics:
+    ax_hits: int = 0
+    som_hits: int = 0
+    vision_hits: int = 0
+    frames_sent: int = 0
+    actions_ok: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "ax_hits": self.ax_hits,
+            "som_hits": self.som_hits,
+            "vision_hits": self.vision_hits,
+            "frames_sent": self.frames_sent,
+            "actions_ok": self.actions_ok,
+        }
 
 
 @dataclass
 class SessionState:
     epoch_id: int = 1
     screen: ScreenGeometry = field(default_factory=ScreenGeometry)
+    displays: list[DisplayDescriptor] = field(default_factory=list)
     provider: str = "gemini"
     mode: str = "act"  # "guide" | "act"
     pacing: str = "balanced"  # "deliberate" | "balanced" | "fast"
     mic_enabled: bool = False
     screen_enabled: bool = True
+    planner_enabled: bool = True
 
     latest_ax: AXWindowSnapshot | None = None
     latest_jpeg: bytes | None = None
+    metrics: SessionMetrics = field(default_factory=SessionMetrics)
 
+    active_plan_task: asyncio.Task[Any] | None = None
     pending_actions: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     pending_confirms: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     pending_hd_frames: dict[str, asyncio.Future[tuple[HDFrameMetadata, bytes]]] = field(
@@ -34,6 +56,10 @@ class SessionState:
             self.epoch_id = new_epoch
         else:
             self.epoch_id += 1
+
+        if self.active_plan_task and not self.active_plan_task.done():
+            self.active_plan_task.cancel()
+        self.active_plan_task = None
 
         for fut in list(self.pending_actions.values()):
             if not fut.done():
@@ -53,7 +79,7 @@ class SessionState:
         return self.epoch_id
 
     def pacing_preview_ms(self) -> int:
-        return {"deliberate": 400, "balanced": 150, "fast": 0}.get(self.pacing, 150)
+        return {"deliberate": 380, "balanced": 140, "fast": 0}.get(self.pacing, 140)
 
     def resolve_action(self, action_id: str, result: dict[str, Any]) -> None:
         fut = self.pending_actions.pop(action_id, None)

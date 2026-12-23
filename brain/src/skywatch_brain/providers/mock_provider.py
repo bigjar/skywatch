@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 
 from ..protocol import HDFrameMetadata, WireRect
@@ -7,7 +8,7 @@ from .base import LiveProvider, ProviderCallbacks
 
 
 class MockProvider(LiveProvider):
-    """Offline fallback provider when no API key is configured, supporting local AX/overlay demos."""
+    """Offline fallback provider supporting local AX, Overlay, Spotlight, and Planner demos without API keys."""
 
     name = "mock"
     model = "local-demo"
@@ -20,7 +21,7 @@ class MockProvider(LiveProvider):
         self._callbacks = callbacks
         await callbacks.on_status(
             "idle",
-            f"Demo mode ({self._reason}). Configure brain/.env or type 'highlight <label>' / 'click <label>'.",
+            f"Demo mode ({self._reason}). Open Preferences to add Gemini/OpenAI keys, or try 'highlight <label>' / 'spotlight <label>'.",
         )
 
     async def stop(self) -> None:
@@ -43,9 +44,17 @@ class MockProvider(LiveProvider):
             res = await cb.on_tool_call(
                 f"demo_{uuid.uuid4().hex[:6]}",
                 "overlay_highlight",
-                {"target": target, "label": f"Target: {target}"},
+                {"target": target, "label": f"Target: {target}", "step_number": 1},
             )
-            await cb.on_agent_text(f"Overlay highlight result: {res}")
+            await cb.on_agent_text(f"Overlay highlight: {res.get('source', res.get('error'))}")
+        elif lower.startswith("spotlight "):
+            target = text.strip()[10:].strip()
+            res = await cb.on_tool_call(
+                f"demo_{uuid.uuid4().hex[:6]}",
+                "overlay_spotlight",
+                {"target": target, "label": target, "step_number": 1},
+            )
+            await cb.on_agent_text(f"Spotlight: {res.get('source', res.get('error'))}")
         elif lower.startswith("circle "):
             target = text.strip()[7:].strip()
             res = await cb.on_tool_call(
@@ -53,7 +62,7 @@ class MockProvider(LiveProvider):
                 "overlay_circle",
                 {"target": target, "label": target},
             )
-            await cb.on_agent_text(f"Overlay circle result: {res}")
+            await cb.on_agent_text(f"Overlay circle: {res.get('source', res.get('error'))}")
         elif lower.startswith("click "):
             target = text.strip()[6:].strip()
             res = await cb.on_tool_call(
@@ -67,9 +76,8 @@ class MockProvider(LiveProvider):
             await cb.on_agent_text("Cleared overlays.")
         else:
             await cb.on_agent_text(
-                f"Running in offline demo mode ({self._reason}). "
-                "Add GEMINI_API_KEY or OPENAI_API_KEY to brain/.env for live multimodal control, "
-                "or test locally with: 'highlight <button>', 'circle <label>', 'click <button>', 'clear'."
+                f"Offline demo mode ({self._reason}). Click the gear icon (⌘,) to add your Gemini or OpenAI key, "
+                "or test locally: 'highlight <label>', 'spotlight <label>', 'click <label>', 'clear'."
             )
         await cb.on_status("idle", "Demo mode ready")
 
@@ -82,5 +90,17 @@ class MockProvider(LiveProvider):
         jpeg: bytes,
         target: str,
         meta: HDFrameMetadata,
-    ) -> WireRect | None:
-        return None
+        som_legend: str = "",
+    ) -> tuple[int | None, WireRect | None]:
+        return None, None
+
+    async def generate_plan(self, prompt: str, jpeg: bytes | None = None) -> str:
+        return json.dumps(
+            {
+                "goal": "Demo Multi-Step Walkthrough",
+                "steps": [
+                    {"id": "1", "title": "Inspect Active UI Tree", "tool": "inspect_ui_tree", "args": {}},
+                    {"id": "2", "title": "Wait Briefly", "tool": "wait_ms", "args": {"ms": 150}},
+                ],
+            }
+        )

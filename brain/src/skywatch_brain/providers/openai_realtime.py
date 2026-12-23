@@ -6,13 +6,15 @@ import base64
 import json
 import logging
 import time
+import uuid
+from collections import deque
 from typing import Any
 
 import websockets
 from openai import AsyncOpenAI
 
 from ..config import Settings
-from ..grounding import parse_normalized_box_json
+from ..grounding import parse_som_or_box_json
 from ..protocol import HDFrameMetadata, WireRect
 from ..tools import SYSTEM_PROMPT, TOOL_SPECS
 from .base import LiveProvider, ProviderCallbacks
@@ -45,7 +47,10 @@ def upsample_pcm16_16k_to_24k(pcm_bytes: bytes) -> bytes:
 
 
 class OpenAIRealtimeProvider(LiveProvider):
+    """OpenAI Realtime provider with sliding-window screen-frame pruning to prevent context blowup."""
+
     name = "openai"
+    MAX_SCREEN_CONTEXT_ITEMS = 2
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -59,11 +64,13 @@ class OpenAIRealtimeProvider(LiveProvider):
         self._send_lock = asyncio.Lock()
         self._latest_jpeg: bytes | None = None
         self._last_image_sent_ts: float = 0.0
+        self._screen_item_ids: deque[str] = deque()
         self._agent_text_buf: str = ""
 
     async def start(self, callbacks: ProviderCallbacks) -> None:
         self._callbacks = callbacks
         self._stop_event.clear()
+        self._screen_item_ids.clear()
         self._runner_task = asyncio.create_task(self._session_loop(), name="openai-realtime-loop")
 
     async def stop(self) -> None:
@@ -81,6 +88,7 @@ class OpenAIRealtimeProvider(LiveProvider):
                 pass
             self._runner_task = None
         self._ws = None
+        self._screen_item_ids.clear()
 
     async def send_audio_pcm16(self, pcm_16khz: bytes) -> None:
         ws = self._ws
@@ -92,11 +100,10 @@ class OpenAIRealtimeProvider(LiveProvider):
 
     async def send_video_jpeg(self, jpeg: bytes) -> None:
         self._latest_jpeg = jpeg
-        # Throttled background visual context update every ~4 seconds if connected
         now = time.monotonic()
-        if self._ws and (now - self._last_image_sent_ts) >= 4.0:
+        if self._ws and (now - self._last_image_sent_ts) >= 3.5:
             self._last_image_sent_ts = now
-            await self._attach_screen_context(jpeg)
+            await self._attach_screen_context_pruned(jpeg)
 
     async def send_text(self, text: str, ax_summary: str | None = None) -> None:
         if not self._ws:
@@ -104,21 +111,13 @@ class OpenAIRealtimeProvider(LiveProvider):
                 await self._callbacks.on_status("error", "OpenAI Realtime session is still connecting...")
             return
 
-        content: list[dict[str, Any]] = []
         if self._latest_jpeg:
-            b64 = base64.b64encode(self._latest_jpeg).decode("ascii")
-            content.append(
-                {
-                    "type": "input_image",
-                    "image_url": f"data:image/jpeg;base64,{b64}",
-                }
-            )
             self._last_image_sent_ts = time.monotonic()
+            await self._attach_screen_context_pruned(self._latest_jpeg)
 
         prompt_text = text
         if ax_summary:
             prompt_text = f"{text}\n\n[Active macOS Window Accessibility Tree]\n{ax_summary}"
-        content.append({"type": "input_text", "text": prompt_text})
 
         await self._send_json(
             {
@@ -126,7 +125,7 @@ class OpenAIRealtimeProvider(LiveProvider):
                 "item": {
                     "type": "message",
                     "role": "user",
-                    "content": content,
+                    "content": [{"type": "input_text", "text": prompt_text}],
                 },
             }
         )
@@ -142,14 +141,16 @@ class OpenAIRealtimeProvider(LiveProvider):
         jpeg: bytes,
         target: str,
         meta: HDFrameMetadata,
-    ) -> WireRect | None:
+        som_legend: str = "",
+    ) -> tuple[int | None, WireRect | None]:
         try:
             b64 = base64.b64encode(jpeg).decode("ascii")
             prompt = (
-                f'Locate the exact UI element described as: "{target}". '
-                'Return ONLY JSON: {"found": true, "box_2d": [ymin, xmin, ymax, xmax]} '
-                "with integer coordinates normalized to 0..1000. "
-                'If not visible, return {"found": false, "box_2d": [0, 0, 0, 0]}.'
+                f'Locate the exact UI element described as: "{target}".\n'
+                f"Numbered Set-of-Mark boxes visible in image:\n{som_legend or '(none)'}\n\n"
+                'If a numbered box matches, return ONLY JSON: {"found": true, "som_id": <int>}.\n'
+                'Otherwise return ONLY JSON: {"found": true, "box_2d": [ymin, xmin, ymax, xmax]} '
+                "with integers normalized to 0..1000. If absent, return {\"found\": false}."
             )
             resp = await self._client.chat.completions.create(
                 model=self.vision_model,
@@ -169,17 +170,38 @@ class OpenAIRealtimeProvider(LiveProvider):
                 ],
             )
             text = resp.choices[0].message.content or ""
-            return parse_normalized_box_json(text, meta)
+            return parse_som_or_box_json(text, meta)
         except Exception as exc:
-            logger.warning("OpenAI HD grounding failed: %s", exc)
-            return None
+            logger.warning("OpenAI HD/SoM grounding failed: %s", exc)
+            return None, None
 
-    async def _attach_screen_context(self, jpeg: bytes) -> None:
+    async def generate_plan(self, prompt: str, jpeg: bytes | None = None) -> str:
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        if jpeg:
+            b64 = base64.b64encode(jpeg).decode("ascii")
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
+                }
+            )
+        resp = await self._client.chat.completions.create(
+            model=self.vision_model,
+            temperature=0.1,
+            response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": content}],
+        )
+        return resp.choices[0].message.content or ""
+
+    async def _attach_screen_context_pruned(self, jpeg: bytes) -> None:
+        """Maintains a bounded sliding window of screen-frame items to prevent context overflow."""
+        item_id = f"scr_{uuid.uuid4().hex[:16]}"
         b64 = base64.b64encode(jpeg).decode("ascii")
         await self._send_json(
             {
                 "type": "conversation.item.create",
                 "item": {
+                    "id": item_id,
                     "type": "message",
                     "role": "user",
                     "content": [
@@ -191,6 +213,10 @@ class OpenAIRealtimeProvider(LiveProvider):
                 },
             }
         )
+        self._screen_item_ids.append(item_id)
+        while len(self._screen_item_ids) > self.MAX_SCREEN_CONTEXT_ITEMS:
+            stale_id = self._screen_item_ids.popleft()
+            await self._send_json({"type": "conversation.item.delete", "item_id": stale_id})
 
     async def _send_json(self, obj: dict[str, Any]) -> None:
         ws = self._ws
@@ -227,6 +253,7 @@ class OpenAIRealtimeProvider(LiveProvider):
                 await callbacks.on_status("watching", f"Connecting OpenAI Realtime ({self.model})...")
                 async with websockets.connect(url, additional_headers=headers, max_size=16 * 1024 * 1024) as ws:
                     self._ws = ws
+                    self._screen_item_ids.clear()
                     await self._send_json(
                         {
                             "type": "session.update",

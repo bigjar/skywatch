@@ -8,11 +8,14 @@ from urllib.parse import parse_qs, urlparse
 
 from websockets.asyncio.server import ServerConnection, serve
 
+from .audit import AuditLogger
 from .config import Settings
 from .grounding import PrecisionGrounder, summarize_ax_tree
+from .planner import TaskPlanner
 from .protocol import (
     AXWindowSnapshot,
     BinaryFrameType,
+    DisplayDescriptor,
     ScreenGeometry,
     WireRect,
     decode_binary_frame,
@@ -41,7 +44,11 @@ class BrainSession:
     def __init__(self, ws: ServerConnection, settings: Settings) -> None:
         self.ws = ws
         self.settings = settings
-        self.state = SessionState(provider=settings.skywatch_default_provider)
+        self.audit = AuditLogger()
+        self.state = SessionState(
+            provider=settings.skywatch_default_provider,
+            planner_enabled=settings.skywatch_planner_enabled,
+        )
         self._provider: LiveProvider | None = None
         self._ws_send_lock = asyncio.Lock()
 
@@ -53,6 +60,14 @@ class BrainSession:
         self.tools = ToolExecutor(
             state=self.state,
             grounder=self.grounder,
+            send_control=self.send_control,
+            audit=self.audit,
+            plan_execute_fn=self._run_planner,
+        )
+        self.planner = TaskPlanner(
+            state=self.state,
+            generate_plan_fn=self._generate_plan,
+            run_tool_fn=self.tools.execute,
             send_control=self.send_control,
         )
 
@@ -97,10 +112,32 @@ class BrainSession:
             },
         )
 
-    async def _locate_in_hd_frame(self, jpeg: bytes, target: str, meta: Any) -> WireRect | None:
+    async def _locate_in_hd_frame(
+        self,
+        jpeg: bytes,
+        target: str,
+        meta: Any,
+        som_legend: str = "",
+    ) -> tuple[int | None, WireRect | None]:
         if self._provider:
-            return await self._provider.locate_in_hd_frame(jpeg, target, meta)
-        return None
+            return await self._provider.locate_in_hd_frame(jpeg, target, meta, som_legend=som_legend)
+        return None, None
+
+    async def _generate_plan(self, prompt: str, jpeg: bytes | None = None) -> str:
+        if self._provider:
+            return await self._provider.generate_plan(prompt, jpeg=jpeg)
+        return "{}"
+
+    async def _run_planner(self, goal: str, epoch_id: int) -> dict[str, Any]:
+        task = asyncio.create_task(self.planner.plan_and_execute(goal, epoch_id))
+        self.state.active_plan_task = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            return {"ok": False, "error": "interrupted"}
+        finally:
+            if self.state.active_plan_task is task:
+                self.state.active_plan_task = None
 
     async def _switch_provider(self, provider_name: str) -> None:
         if self._provider:
@@ -116,7 +153,10 @@ class BrainSession:
             on_agent_text=lambda txt: self.send_control("hud.status", {"state": "acting", "agent_text": txt}),
             on_user_transcript=lambda txt: self.send_control("hud.status", {"state": "listening", "transcript": txt}),
             on_barge_in=self._handle_barge_in,
-            on_status=lambda st, msg: self.send_control("hud.status", {"state": st, "message": msg}),
+            on_status=lambda st, msg: self.send_control(
+                "hud.status",
+                {"state": st, "message": msg, "metrics": self.state.metrics.to_dict()},
+            ),
             on_tool_call=self._handle_tool_call,
         )
         await provider.start(callbacks)
@@ -126,6 +166,9 @@ class BrainSession:
                 "provider": provider.name,
                 "available_providers": self.settings.available_providers(),
                 "model": provider.model,
+                "has_gemini_key": bool(self.settings.gemini_api_key.strip()),
+                "has_openai_key": bool(self.settings.openai_api_key.strip()),
+                "planner_enabled": self.state.planner_enabled,
             },
         )
 
@@ -135,7 +178,6 @@ class BrainSession:
         if provider_name == "openai" and self.settings.openai_api_key:
             return OpenAIRealtimeProvider(self.settings)
 
-        # Fallback to whichever key exists, or offline demo mode
         if self.settings.gemini_api_key:
             return GeminiLiveProvider(self.settings)
         if self.settings.openai_api_key:
@@ -158,9 +200,16 @@ class BrainSession:
                 "state": "watching" if res.get("ok") else "paused",
                 "message": f"{name}: {'ok' if res.get('ok') else res.get('error')}",
                 "latency_ms": latency,
+                "metrics": self.state.metrics.to_dict(),
             },
         )
         return res
+
+    async def _send_settings_state(self) -> None:
+        await self.send_control(
+            "settings.state",
+            self.settings.to_redacted_dict(audit_log_path=str(self.audit.path)),
+        )
 
     async def _handle_text(self, raw: str) -> None:
         try:
@@ -175,10 +224,28 @@ class BrainSession:
         if msg_type == "session.hello":
             if "screen" in payload:
                 self.state.screen = ScreenGeometry.model_validate(payload["screen"])
+            if isinstance(payload.get("displays"), list):
+                self.state.displays = [DisplayDescriptor.model_validate(d) for d in payload["displays"]]
             self.state.mode = str(payload.get("mode", self.state.mode))
             self.state.pacing = str(payload.get("pacing", self.state.pacing))
+            if "planner_enabled" in payload:
+                self.state.planner_enabled = bool(payload["planner_enabled"])
             requested = str(payload.get("provider", self.settings.skywatch_default_provider))
             await self._switch_provider(requested)
+            await self._send_settings_state()
+            return
+
+        if msg_type == "settings.get":
+            await self._send_settings_state()
+            return
+
+        if msg_type == "settings.update":
+            needs_reconnect = self.settings.apply_update(payload, persist=True)
+            self.state.planner_enabled = self.settings.skywatch_planner_enabled
+            await self._send_settings_state()
+            if needs_reconnect:
+                target_provider = str(payload.get("default_provider") or self.state.provider)
+                await self._switch_provider(target_provider)
             return
 
         if msg_type == "ui.config":
@@ -186,6 +253,8 @@ class BrainSession:
             self.state.pacing = str(payload.get("pacing", self.state.pacing))
             self.state.mic_enabled = bool(payload.get("mic_enabled", self.state.mic_enabled))
             self.state.screen_enabled = bool(payload.get("screen_enabled", self.state.screen_enabled))
+            if "planner_enabled" in payload:
+                self.state.planner_enabled = bool(payload["planner_enabled"])
             requested = str(payload.get("provider", self.state.provider))
             if requested != self.state.provider:
                 await self._switch_provider(requested)
@@ -203,7 +272,11 @@ class BrainSession:
             text = str(payload.get("text", "")).strip()
             if not text:
                 return
-            self.state.bump_epoch(new_epoch=epoch_id, reason="new_user_text")
+            use_planner = bool(payload.get("use_planner", False))
+            cur_epoch = self.state.bump_epoch(new_epoch=epoch_id, reason="new_user_text")
+            if use_planner and self.state.planner_enabled:
+                asyncio.create_task(self._run_planner(text, cur_epoch))
+                return
             if self._provider:
                 ax_summary = summarize_ax_tree(self.state.latest_ax, limit=45)
                 await self._provider.send_text(text, ax_summary=ax_summary)
@@ -240,6 +313,7 @@ class BrainSession:
 
         if frame_type == BinaryFrameType.SCREEN_JPEG:
             self.state.latest_jpeg = payload
+            self.state.metrics.frames_sent += 1
             if self._provider:
                 await self._provider.send_video_jpeg(payload)
             return

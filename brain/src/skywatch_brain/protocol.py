@@ -30,6 +30,16 @@ class ScreenGeometry(BaseModel):
     scale: float = 2.0
 
 
+class DisplayDescriptor(BaseModel):
+    id: int = 0
+    x: float = 0.0
+    y: float = 0.0
+    width: float = 1440.0
+    height: float = 900.0
+    scale: float = 2.0
+    is_primary: bool = True
+
+
 class AXElementNode(BaseModel):
     id: str
     role: str
@@ -56,7 +66,7 @@ class AXWindowSnapshot(BaseModel):
 
 class OverlayItem(BaseModel):
     id: str
-    kind: Literal["box", "circle", "arrow", "cursor", "ripple", "badge"]
+    kind: Literal["box", "circle", "arrow", "cursor", "ripple", "badge", "spotlight"]
     x: float
     y: float
     w: float | None = None
@@ -64,6 +74,7 @@ class OverlayItem(BaseModel):
     to_x: float | None = None
     to_y: float | None = None
     label: str | None = None
+    step_number: int | None = None
     color: Literal["sky", "amber", "emerald", "rose"] = "sky"
     ttl_ms: int | None = 3500
 
@@ -80,6 +91,10 @@ class ActionCommand(BaseModel):
         "type_text",
         "hotkey",
         "open_app",
+        "open_url",
+        "applescript",
+        "clipboard_read",
+        "clipboard_write",
         "wait",
     ]
     x: float | None = None
@@ -91,8 +106,11 @@ class ActionCommand(BaseModel):
     text: str | None = None
     keys: list[str] | None = None
     app_name: str | None = None
+    url: str | None = None
+    script: str | None = None
     ms: int | None = None
     preview_ms: int | None = None
+    verify_after: bool = True
 
 
 class ConfirmRequest(BaseModel):
@@ -102,6 +120,30 @@ class ConfirmRequest(BaseModel):
     risk: Literal["medium", "high"] = "high"
     target_rect: WireRect | None = None
     action_summary: str
+
+
+class PlanStep(BaseModel):
+    id: str
+    title: str
+    status: Literal["pending", "in_progress", "done", "failed", "skipped"] = "pending"
+    detail: str | None = None
+    source: str | None = None
+
+
+class PlanUpdate(BaseModel):
+    plan_id: str
+    goal: str
+    status: Literal["running", "done", "failed", "cancelled"] = "running"
+    steps: list[PlanStep] = Field(default_factory=list)
+
+
+class ActivityEvent(BaseModel):
+    id: str
+    ts_ms: int = Field(default_factory=now_ms)
+    role: Literal["user", "agent", "tool", "safety", "system"]
+    title: str
+    detail: str | None = None
+    badge: str | None = None
 
 
 class HDFrameMetadata(BaseModel):

@@ -3,7 +3,7 @@ import AppKit
 
 struct RippleEffect: Identifiable, Equatable {
     let id: String
-    let point: CGPoint
+    let point: CGPoint // global top-left CG coords
     let color: Color
     let createdAt: Date
 }
@@ -11,28 +11,34 @@ struct RippleEffect: Identifiable, Equatable {
 @MainActor
 final class OverlayStore: ObservableObject {
     @Published var items: [OverlayItem] = []
-    @Published var virtualCursor: CGPoint? = nil
+    @Published var virtualCursor: CGPoint? = nil // global top-left CG coords
     @Published var virtualCursorLabel: String? = nil
     @Published var ripples: [RippleEffect] = []
     @Published var pendingConfirm: ConfirmRequestPayload? = nil
+    @Published var edgeState: String = "idle" // idle | watching | guiding | acting | confirming
 
     private var expiryTasks: [String: Task<Void, Never>] = [:]
     var onConfirmDecision: ((String, Bool) -> Void)?
 
     func applyDraw(_ payload: OverlayDrawPayload) {
+        if let edge = payload.edgeState {
+            withAnimation(.easeInOut(duration: 0.35)) {
+                edgeState = edge
+            }
+        }
         if payload.replace == true {
             clearAll(keepConfirm: true)
         }
         for item in payload.items {
             switch item.kind {
             case .cursor:
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
                     virtualCursor = CGPoint(x: item.x, y: item.y)
                     virtualCursorLabel = item.label
                 }
                 scheduleCursorFade(ttlMs: item.ttlMs ?? 2500)
             case .ripple:
-                triggerRipple(at: CGPoint(x: item.x, y: item.y), color: colorFor(item.color))
+                triggerRipple(at: CGPoint(x: item.x, y: item.y), color: SkyTheme.color(for: item.color))
             default:
                 if let idx = items.firstIndex(where: { $0.id == item.id }) {
                     items[idx] = item
@@ -47,17 +53,17 @@ final class OverlayStore: ObservableObject {
     }
 
     func showVirtualPointer(at point: CGPoint, label: String? = nil, ripple: Bool = false) {
-        withAnimation(.spring(response: 0.18, dampingFraction: 0.85)) {
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.86)) {
             virtualCursor = point
             virtualCursorLabel = label
         }
         if ripple {
-            triggerRipple(at: point, color: .cyan)
+            triggerRipple(at: point, color: SkyTheme.sky)
         }
         scheduleCursorFade(ttlMs: 1800)
     }
 
-    func triggerRipple(at point: CGPoint, color: Color = .cyan) {
+    func triggerRipple(at point: CGPoint, color: Color = SkyTheme.sky) {
         let id = UUID().uuidString
         ripples.append(RippleEffect(id: id, point: point, color: color, createdAt: Date()))
         Task {
@@ -94,11 +100,15 @@ final class OverlayStore: ObservableObject {
 
     func showConfirm(_ req: ConfirmRequestPayload) {
         pendingConfirm = req
+        withAnimation(.easeInOut(duration: 0.25)) {
+            edgeState = "confirming"
+        }
     }
 
     func resolveConfirm(approved: Bool) {
         guard let req = pendingConfirm else { return }
         pendingConfirm = nil
+        edgeState = approved ? "acting" : "idle"
         onConfirmDecision?(req.confirmId, approved)
     }
 
@@ -127,66 +137,94 @@ final class OverlayStore: ObservableObject {
             }
         }
     }
-
-    func colorFor(_ color: OverlayColor?) -> Color {
-        switch color ?? .sky {
-        case .sky: return Color(red: 0.22, green: 0.74, blue: 0.98)
-        case .amber: return Color(red: 0.98, green: 0.75, blue: 0.14)
-        case .emerald: return Color(red: 0.20, green: 0.83, blue: 0.60)
-        case .rose: return Color(red: 0.98, green: 0.36, blue: 0.45)
-        }
-    }
 }
 
-// MARK: - Full-Screen Overlay Window (Click-through except during ConfirmSheet)
+// MARK: - Multi-Display Overlay Coordinator
 
 @MainActor
 final class OverlayWindowController {
-    let window: NSPanel
+    private var panels: [(displayID: UInt32, cgRect: CGRect, panel: NSPanel)] = []
     private let store: OverlayStore
+    private var screenObserver: NSObjectProtocol?
 
     init(store: OverlayStore) {
         self.store = store
-        let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let panel = NSPanel(
-            contentRect: screenFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .screenSaver
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.title = "SkywatchOverlay"
-
-        let hosting = NSHostingView(rootView: OverlayCanvasView(store: store))
-        hosting.frame = NSRect(origin: .zero, size: screenFrame.size)
-        hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
-        panel.setFrame(screenFrame, display: true)
-        panel.orderFrontRegardless()
-
-        self.window = panel
-    }
-
-    var windowNumber: Int {
-        window.windowNumber
-    }
-
-    func setInteractive(_ interactive: Bool) {
-        window.ignoresMouseEvents = !interactive
-        if interactive {
-            window.orderFrontRegardless()
+        rebuildPanels()
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.rebuildPanels()
+            }
         }
     }
 
-    func updateFrameToMainScreen() {
-        guard let screen = NSScreen.main else { return }
-        window.setFrame(screen.frame, display: true)
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+    }
+
+    func rebuildPanels() {
+        for entry in panels {
+            entry.panel.orderOut(nil)
+        }
+        panels.removeAll()
+
+        let displays = DisplayTopology.allDisplays()
+        for entry in displays {
+            let panel = NSPanel(
+                contentRect: entry.screen.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.level = .screenSaver
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
+            panel.title = "SkywatchOverlay-\(entry.descriptor.id)"
+
+            let hosting = NSHostingView(
+                rootView: OverlayCanvasView(
+                    store: store,
+                    displayRect: entry.cgRect,
+                    isPrimaryDisplay: entry.descriptor.isPrimary
+                )
+            )
+            hosting.frame = NSRect(origin: .zero, size: entry.screen.frame.size)
+            hosting.autoresizingMask = [.width, .height]
+            panel.contentView = hosting
+            panel.setFrame(entry.screen.frame, display: true)
+            panel.orderFrontRegardless()
+
+            panels.append((entry.descriptor.id, entry.cgRect, panel))
+        }
+    }
+
+    func setInteractive(_ interactive: Bool, for targetRect: WireRect? = nil) {
+        for entry in panels {
+            if !interactive {
+                entry.panel.ignoresMouseEvents = true
+                continue
+            }
+            let shouldActivate: Bool
+            if let t = targetRect {
+                let pt = CGPoint(x: t.x + t.w / 2, y: t.y + t.h / 2)
+                shouldActivate = entry.cgRect.contains(pt)
+            } else {
+                shouldActivate = entry.displayID == CGMainDisplayID()
+            }
+            entry.panel.ignoresMouseEvents = !shouldActivate
+            if shouldActivate {
+                entry.panel.orderFrontRegardless()
+            }
+        }
     }
 }

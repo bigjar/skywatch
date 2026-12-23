@@ -1,47 +1,49 @@
 # Skywatch
 
-A macOS-native, real-time computer-use and visual-guidance desktop agent inspired by OpenAI Skydive.
+A commercial-grade, macOS-native real-time computer-use and visual-guidance desktop agent inspired by OpenAI Skydive.
 
-## Architecture
+## Highlights (v1.0)
 
-Skywatch splits cleanly into two local processes communicating over an authenticated localhost WebSocket:
+### Product, UI & Interaction (`macos/` — Swift 6 / AppKit + SwiftUI)
+- **Liquid Glass Progressive HUD (`Option + Space`)**: Native `NSVisualEffectView` floating capsule that collapses to a sleek status pill or expands into a Command & Plan Studio with live acoustic RMS orb, prompt suggestions, step timeline, activity feed, and grounding telemetry.
+- **Multi-Display Visual Overlays**: Independent full-screen click-through `NSPanel` per connected display supporting luminous highlight boxes, numbered step badges, pulsing callout circles, curved arrows, focus-dimming **Spotlight** cutouts, smooth virtual cursor, click ripples, and **Ambient Screen Edge Glow** for peripheral live awareness.
+- **First-Run Onboarding Wizard & 4-Tab Preferences Studio (`⌘,`)**: Guided macOS permission setup, in-app API key configuration (persisted locally to `brain/.env` with `0600` permissions + hot-reload), privacy app exclusion list, and grounding diagnostics.
+- **Tactile Feedback & Instant Safety Takeover**: Subtle optional macOS sound cues, interactive keyboard-accelerated Confirm cards (`Return` to approve / `Esc` to cancel), and a Quartz Event Tap that detects physical mouse takeover or `Esc` in milliseconds while ignoring Skywatch's own magic-tagged synthetic events.
 
-- **`macos/` (`SkywatchApp`, Swift / AppKit + SwiftUI)**
-  - `ScreenCaptureKit` frame-diff screen streaming with `SCContentFilter` self-exclusion (overlay never feeds back into the model)
-  - Pre-send `AXSecureTextField` redaction (masks focused password fields before JPEG encoding)
-  - `AVAudioEngine` voice-processing I/O (hardware AEC) for full-duplex 16kHz mic uplink & 24kHz TTS downlink with instant barge-in flush
-  - `AXUIElement` active-window accessibility tree snapshots
-  - `CGEvent` synthetic input execution (tagged with a custom `eventSourceUserData` magic number)
-  - Quartz Event Tap safety monitor: physical mouse takeover or `Esc` immediately bumps `epoch_id` and aborts queued actions
-  - Full-screen transparent click-through `NSPanel` overlay (highlights, callout circles, arrows, labels, virtual cursor, click ripples, interactive Confirm card) + `Option+Space` floating command capsule HUD
-- **`brain/` (`skywatch-brain`, Python 3.11 + `uv`)**
-  - Authenticated local WebSocket bridge (`127.0.0.1`)
-  - Pluggable live multimodal providers: **Gemini Live API** (default) and **OpenAI Realtime API** (switchable from HUD)
-  - Dual-channel grounding: **L1** fast AX tree semantic matching (<50ms, zero tokens) + **L2** 1:1 HD screenshot / ROI vision grounding fallback
-  - `epoch_id` staleness guard & risk-tiered safety confirmation policy
+### Intelligence & macOS Execution Engine (`brain/` — Python 3.11 + `uv`)
+- **Dual Real-Time Multimodal Providers**: Switch live between **Gemini Live API** (WebSocket native audio + video + tools) and **OpenAI Realtime API** (with 16kHz→24kHz PCM resampler and bounded **sliding-window screen-frame pruning** to prevent context blowup).
+- **Fast / Slow Dual-Brain Architecture**: Fast Live Brain handles full-duplex voice, barge-in, visual guidance, and quick actions; Slow-Brain **TaskPlanner** decomposes complex multi-step workflows, streams real-time progress to the HUD timeline, and performs self-healing retries.
+- **Two-Stage Precision Grounding**:
+  - **L1 (<50ms, zero tokens)**: Semantic + CJK-aware matching against active `AXUIElement` tree.
+  - **L2 (Set-of-Mark + 1:1 HD / ROI)**: Annotates on-demand 1:1 Retina captures with numbered `[1]..[N]` SoM tags for high-precision clicking on Chrome, Electron, and 4K UIs.
+- **Closed-Loop Verification & IME-Safe Hybrid Control**:
+  - Every UI mutation waits for settle and returns post-action AX tree & `ui_changed` status.
+  - Non-ASCII / Chinese text uses clipboard-preserving `Cmd+V` injection (zero IME garbling).
+  - Hybrid native tools (`open_url`, `open_app`, `clipboard_read/write`, safety-gated `run_applescript`) complete system tasks in a single step.
+- **Privacy & Audit**: Compositor-level `SCContentFilter` excludes Skywatch's own windows **plus** privacy-blocked apps (1Password, Keychain Access, Bitwarden, etc.), focused `AXSecureTextField` password boxes are masked pre-encode, and all actions/confirmations log to `~/.skywatch/audit.jsonl`.
 
 ## Quick Start
 
-1. Configure API keys:
-   ```bash
-   cp brain/.env.example brain/.env
-   # Fill in GEMINI_API_KEY and/or OPENAI_API_KEY
-   ```
-2. Install Python dependencies:
-   ```bash
-   cd brain && uv sync --dev
-   ```
-3. Launch both Brain and macOS app:
-   ```bash
-   ./scripts/dev.sh
-   ```
-4. Grant macOS permissions when prompted (or via the in-app permission panel):
-   - **Screen Recording** (ScreenCaptureKit)
-   - **Accessibility** (AXUIElement + CGEvent + global safety monitor)
-   - **Microphone** (voice steering)
+```bash
+# 1. Install Python Brain dependencies
+cd brain && uv sync --extra dev
 
-## Shortcuts & Safety
+# 2. Launch Skywatch (auto-opens Onboarding Wizard to grant permissions & enter API keys)
+cd .. && ./scripts/dev.sh
+```
 
-- **`Option + Space`**: Toggle floating command capsule HUD
-- **`Esc`** or **moving the physical mouse**: Immediately interrupts active actions, bumps `epoch_id`, and flushes TTS playback
-- **Guide vs. Act Mode**: Switch between read-only Overlay guidance and active desktop control from the HUD
+Or build the standalone native `.app` bundle:
+```bash
+./scripts/build_app.sh
+open build/Skywatch.app
+```
+
+## Testing & Verification
+
+```bash
+# Swift native macOS app
+cd macos && swift build
+
+# Python Brain unit, grounding, planner, safety, and WebSocket E2E tests
+cd brain && uv run pytest -v && uv run ruff check src tests
+```

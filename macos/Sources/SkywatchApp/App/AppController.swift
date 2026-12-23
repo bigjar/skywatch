@@ -9,17 +9,22 @@ final class AppController: ObservableObject {
 
     private let overlayController: OverlayWindowController
     private let hudController: HUDWindowController
+    private let onboardingController = OnboardingWindowController()
+    private let preferencesController = PreferencesWindowController()
     private let brainProcess = BrainProcessManager()
     private let brainClient: BrainClient
     private let screenStreamer = ScreenStreamer()
     private let audioIO = AudioIO()
     private let inputExecutor = InputExecutor()
     private let safetyMonitor = SafetyMonitor()
+    private let soundCues = SoundCues()
+
     private var hotKey: GlobalHotKey?
     private var axTimer: Timer?
     private var permissionTimer: Timer?
 
     private var currentEpoch: Int = 1
+    private var didCheckOnboarding = false
     private let decoder = JSONDecoder()
 
     init() {
@@ -43,7 +48,6 @@ final class AppController: ObservableObject {
 
         hudController.show()
 
-        // Periodically refresh permissions and active window AX snapshot
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshPermissions()
@@ -61,6 +65,63 @@ final class AppController: ObservableObject {
         hudController.toggle()
     }
 
+    func openPreferences() {
+        brainClient.sendEnvelope(type: "settings.get", epochId: currentEpoch, payload: EmptyPayload())
+        preferencesController.show(
+            vm: hudVM,
+            onSaveSettings: { [weak self] patch in
+                self?.sendSettingsUpdate(patch)
+            },
+            onOpenOnboarding: { [weak self] in
+                self?.openOnboarding()
+            }
+        )
+    }
+
+    func openOnboarding() {
+        brainClient.sendEnvelope(type: "settings.get", epochId: currentEpoch, payload: EmptyPayload())
+        onboardingController.show(
+            vm: hudVM,
+            onSaveKeys: { [weak self] geminiKey, openaiKey, provider in
+                guard let self else { return }
+                self.hudVM.provider = provider
+                self.sendSettingsUpdate(
+                    SettingsUpdatePayload(
+                        geminiApiKey: geminiKey,
+                        openaiApiKey: openaiKey,
+                        defaultProvider: provider.rawValue
+                    )
+                )
+            }
+        )
+    }
+
+    func runDemoOverlay() {
+        let displays = DisplayTopology.allDisplays()
+        let rect = displays.first(where: { $0.descriptor.isPrimary })?.cgRect ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let cx = Double(rect.midX)
+        let cy = Double(rect.midY)
+        overlayStore.applyDraw(
+            OverlayDrawPayload(
+                items: [
+                    OverlayItem(id: "demo_box", kind: .box, x: cx - 180, y: cy - 90, w: 340, h: 92, label: "Step 1 · Target Control", stepNumber: 1, color: .sky, ttlMs: 4800),
+                    OverlayItem(id: "demo_circle", kind: .circle, x: cx + 225, y: cy - 42, w: 72, h: 72, label: "Confirm Button", stepNumber: 2, color: .emerald, ttlMs: 4800),
+                    OverlayItem(id: "demo_arrow", kind: .arrow, x: cx - 250, y: cy + 95, toX: cx - 170, toY: cy + 12, label: "Click here next", color: .amber, ttlMs: 4800),
+                    OverlayItem(id: "demo_cursor", kind: .cursor, x: cx + 225, y: cy - 42, label: "Skywatch", color: .sky, ttlMs: 3600),
+                    OverlayItem(id: "demo_ripple", kind: .ripple, x: cx + 225, y: cy - 42, color: .sky, ttlMs: 800)
+                ],
+                replace: true,
+                edgeState: "guiding"
+            )
+        )
+        Task {
+            try? await Task.sleep(nanoseconds: 4_800_000_000)
+            if self.overlayStore.items.isEmpty && self.overlayStore.pendingConfirm == nil {
+                self.overlayStore.edgeState = "idle"
+            }
+        }
+    }
+
     func shutdown() {
         axTimer?.invalidate()
         permissionTimer?.invalidate()
@@ -74,7 +135,7 @@ final class AppController: ObservableObject {
     // MARK: - Wiring
 
     private func wireCallbacks() {
-        hudVM.onSubmitText = { [weak self] text in
+        hudVM.onSubmitText = { [weak self] text, usePlanner in
             guard let self else { return }
             self.currentEpoch += 1
             self.audioIO.flushPlayback()
@@ -82,11 +143,13 @@ final class AppController: ObservableObject {
             self.overlayController.setInteractive(false)
             self.hudVM.transcript = text
             self.hudVM.state = "thinking"
+            self.overlayStore.edgeState = self.hudVM.mode == .guide ? "guiding" : "acting"
+            self.hudVM.appendActivity(ActivityEventPayload(id: UUID().uuidString, tsMs: nowMs(), role: "user", title: text, detail: usePlanner ? "Planner" : nil, badge: usePlanner ? "PLAN" : nil))
             self.pushAXSnapshotIfNeeded(force: true)
             self.brainClient.sendEnvelope(
                 type: "user.text",
                 epochId: self.currentEpoch,
-                payload: UserTextPayload(text: text)
+                payload: UserTextPayload(text: text, usePlanner: usePlanner)
             )
         }
 
@@ -115,6 +178,24 @@ final class AppController: ObservableObject {
             self?.runDemoOverlay()
         }
 
+        hudVM.onClearOverlay = { [weak self] in
+            self?.overlayStore.clearAll(keepConfirm: false)
+            self?.overlayStore.edgeState = "idle"
+            self?.overlayController.setInteractive(false)
+        }
+
+        hudVM.onOpenSettings = { [weak self] in
+            self?.openPreferences()
+        }
+
+        hudVM.onOpenOnboarding = { [weak self] in
+            self?.openOnboarding()
+        }
+
+        hudVM.onToggleExpand = { [weak self] expanded in
+            self?.hudController.resizeAndPosition(expanded: expanded, recenter: false)
+        }
+
         overlayStore.onConfirmDecision = { [weak self] confirmId, approved in
             guard let self else { return }
             self.overlayController.setInteractive(false)
@@ -124,6 +205,7 @@ final class AppController: ObservableObject {
                 payload: ConfirmDecisionPayload(confirmId: confirmId, approved: approved)
             )
             if !approved {
+                self.soundCues.play(.interrupt)
                 self.hudVM.state = "paused"
                 self.hudVM.statusMessage = "Action cancelled by user."
             }
@@ -151,6 +233,18 @@ final class AppController: ObservableObject {
             }
         }
 
+        audioIO.onMicLevel = { [weak self] level in
+            Task { @MainActor in
+                self?.hudVM.micLevel = level
+            }
+        }
+
+        audioIO.onAgentLevel = { [weak self] level in
+            Task { @MainActor in
+                self?.hudVM.agentLevel = level
+            }
+        }
+
         brainClient.onConnect = { [weak self] in
             Task { @MainActor in
                 self?.handleConnected()
@@ -162,6 +256,7 @@ final class AppController: ObservableObject {
                 self?.hudVM.isConnected = false
                 self?.hudVM.state = "idle"
                 self?.hudVM.statusMessage = "Reconnecting to Brain..."
+                self?.overlayStore.edgeState = "idle"
                 self?.safetyMonitor.isAgentActing = false
             }
         }
@@ -186,16 +281,17 @@ final class AppController: ObservableObject {
         hudVM.isConnected = true
         hudVM.statusMessage = "Connected to Skywatch Brain"
 
-        let screen = NSScreen.main
-        let size = screen?.frame.size ?? CGSize(width: 1440, height: 900)
-        let scale = screen?.backingScaleFactor ?? 2.0
+        let displays = DisplayTopology.allDisplays().map { $0.descriptor }
         let hello = SessionHelloPayload(
-            screen: ScreenGeometry(width: Double(size.width), height: Double(size.height), scale: Double(scale)),
+            screen: DisplayTopology.primaryGeometry(),
+            displays: displays,
             provider: hudVM.provider.rawValue,
             mode: hudVM.mode.rawValue,
-            pacing: hudVM.pacing.rawValue
+            pacing: hudVM.pacing.rawValue,
+            plannerEnabled: hudVM.plannerEnabled
         )
         brainClient.sendEnvelope(type: "session.hello", epochId: currentEpoch, payload: hello)
+        brainClient.sendEnvelope(type: "settings.get", epochId: currentEpoch, payload: EmptyPayload())
 
         if hudVM.screenEnabled {
             Task { await screenStreamer.start() }
@@ -207,6 +303,7 @@ final class AppController: ObservableObject {
     }
 
     private func applyConfigChange() {
+        soundCues.enabled = hudVM.soundCuesEnabled
         if hudVM.screenEnabled {
             Task { await screenStreamer.start() }
         } else {
@@ -224,19 +321,34 @@ final class AppController: ObservableObject {
             mode: hudVM.mode.rawValue,
             pacing: hudVM.pacing.rawValue,
             micEnabled: hudVM.micEnabled,
-            screenEnabled: hudVM.screenEnabled
+            screenEnabled: hudVM.screenEnabled,
+            plannerEnabled: hudVM.plannerEnabled
         )
         brainClient.sendEnvelope(type: "ui.config", epochId: currentEpoch, payload: cfg)
+    }
+
+    private func sendSettingsUpdate(_ patch: SettingsUpdatePayload) {
+        if let apps = patch.privacyBlockedApps {
+            Task { await screenStreamer.updateBlockedApps(apps) }
+        }
+        brainClient.sendEnvelope(type: "settings.update", epochId: currentEpoch, payload: patch)
     }
 
     private func triggerInterrupt(reason: String) {
         currentEpoch += 1
         safetyMonitor.isAgentActing = false
+        soundCues.play(.interrupt)
         audioIO.flushPlayback()
         overlayStore.clearAll(keepConfirm: false)
+        overlayStore.edgeState = "idle"
         overlayController.setInteractive(false)
         hudVM.state = "paused"
         hudVM.statusMessage = "Interrupted (\(reason))"
+        if var plan = hudVM.activePlan, plan.status == "running" {
+            plan.status = "cancelled"
+            hudVM.activePlan = plan
+        }
+        hudVM.appendActivity(ActivityEventPayload(id: UUID().uuidString, tsMs: nowMs(), role: "safety", title: "Interrupted", detail: reason, badge: "STOP"))
         brainClient.sendEnvelope(
             type: "user.interrupt",
             epochId: currentEpoch,
@@ -276,7 +388,25 @@ final class AppController: ObservableObject {
         switch header.type {
         case "session.ready":
             if let env = try? decoder.decode(WireEnvelope<SessionReadyPayload>.self, from: data) {
+                hudVM.activeModelName = env.payload.model
                 hudVM.statusMessage = "Ready (\(env.payload.provider): \(env.payload.model))"
+                if let p = env.payload.plannerEnabled {
+                    hudVM.plannerEnabled = p
+                }
+            }
+
+        case "settings.state":
+            if let env = try? decoder.decode(WireEnvelope<SettingsStatePayload>.self, from: data) {
+                hudVM.settingsState = env.payload
+                hudVM.plannerEnabled = env.payload.plannerEnabled
+                Task { await screenStreamer.updateBlockedApps(env.payload.privacyBlockedApps) }
+                if !didCheckOnboarding {
+                    didCheckOnboarding = true
+                    let needsSetup = (!env.payload.hasGeminiKey && !env.payload.hasOpenaiKey) || !hudVM.hasScreenPermission
+                    if needsSetup {
+                        openOnboarding()
+                    }
+                }
             }
 
         case "hud.status":
@@ -286,7 +416,30 @@ final class AppController: ObservableObject {
                 if let tr = env.payload.transcript { hudVM.transcript = tr }
                 if let ag = env.payload.agentText { hudVM.agentText = ag }
                 if let ms = env.payload.latencyMs { hudVM.latencyMs = ms }
+                if let m = env.payload.metrics { hudVM.metrics = m }
                 safetyMonitor.isAgentActing = (env.payload.state == "acting")
+                if env.payload.state == "idle" || env.payload.state == "paused" {
+                    if overlayStore.pendingConfirm == nil {
+                        overlayStore.edgeState = "idle"
+                    }
+                } else if env.payload.state == "acting" {
+                    overlayStore.edgeState = "acting"
+                } else if env.payload.state == "listening" && hudVM.micEnabled {
+                    overlayStore.edgeState = hudVM.mode == .guide ? "guiding" : "watching"
+                }
+            }
+
+        case "plan.update":
+            if let env = try? decoder.decode(WireEnvelope<PlanUpdatePayload>.self, from: data) {
+                hudVM.activePlan = env.payload
+                if env.payload.status == "done" {
+                    soundCues.play(.done)
+                }
+            }
+
+        case "activity.event":
+            if let env = try? decoder.decode(WireEnvelope<ActivityEventPayload>.self, from: data) {
+                hudVM.appendActivity(env.payload)
             }
 
         case "overlay.draw":
@@ -306,8 +459,9 @@ final class AppController: ObservableObject {
             guard header.epochId >= currentEpoch else { return }
             if let env = try? decoder.decode(WireEnvelope<ConfirmRequestPayload>.self, from: data) {
                 safetyMonitor.isAgentActing = false
+                soundCues.play(.confirm)
                 overlayStore.showConfirm(env.payload)
-                overlayController.setInteractive(true)
+                overlayController.setInteractive(true, for: env.payload.targetRect)
                 hudVM.state = "confirming"
                 hudVM.statusMessage = env.payload.title
             }
@@ -340,16 +494,17 @@ final class AppController: ObservableObject {
             brainClient.sendEnvelope(
                 type: "action.result",
                 epochId: currentEpoch,
-                payload: ActionResultPayload(actionId: cmd.actionId, ok: false, error: "stale_epoch")
+                payload: ActionResultPayload(actionId: cmd.actionId, ok: false, error: "stale_epoch", uiChanged: false, output: nil, postAx: nil)
             )
             return
         }
 
-        guard hudVM.mode == .act else {
+        let readOnlyTools: Set<String> = ["wait", "clipboard_read"]
+        guard hudVM.mode == .act || readOnlyTools.contains(cmd.kind) else {
             brainClient.sendEnvelope(
                 type: "action.result",
                 epochId: currentEpoch,
-                payload: ActionResultPayload(actionId: cmd.actionId, ok: false, error: "blocked_in_guide_mode")
+                payload: ActionResultPayload(actionId: cmd.actionId, ok: false, error: "blocked_in_guide_mode", uiChanged: false, output: nil, postAx: nil)
             )
             return
         }
@@ -360,16 +515,20 @@ final class AppController: ObservableObject {
         }
 
         safetyMonitor.isAgentActing = true
+        soundCues.enabled = hudVM.soundCuesEnabled
         Task { [weak self] in
             guard let self else { return }
-            let (ok, err) = await self.inputExecutor.execute(
+            let outcome = await self.inputExecutor.execute(
                 effectiveCmd,
                 isStillValid: { [weak self] in
                     guard let self else { return false }
-                    return epochId >= self.currentEpoch && self.hudVM.mode == .act
+                    return epochId >= self.currentEpoch && (self.hudVM.mode == .act || readOnlyTools.contains(cmd.kind))
                 },
                 onPointerPreview: { [weak self] pt, label, ripple in
                     Task { @MainActor in
+                        if ripple {
+                            self?.soundCues.play(.tick)
+                        }
                         self?.overlayStore.showVirtualPointer(at: pt, label: label, ripple: ripple)
                     }
                 }
@@ -378,26 +537,15 @@ final class AppController: ObservableObject {
             self.brainClient.sendEnvelope(
                 type: "action.result",
                 epochId: self.currentEpoch,
-                payload: ActionResultPayload(actionId: cmd.actionId, ok: ok, error: err)
+                payload: ActionResultPayload(
+                    actionId: cmd.actionId,
+                    ok: outcome.ok,
+                    error: outcome.error,
+                    uiChanged: outcome.uiChanged,
+                    output: outcome.output,
+                    postAx: outcome.postAx
+                )
             )
         }
-    }
-
-    private func runDemoOverlay() {
-        let size = NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
-        let cx = Double(size.width / 2)
-        let cy = Double(size.height / 2)
-        overlayStore.applyDraw(
-            OverlayDrawPayload(
-                items: [
-                    OverlayItem(id: "demo_box", kind: .box, x: cx - 160, y: cy - 80, w: 320, h: 90, label: "Skywatch Highlight Box", color: .sky, ttlMs: 4000),
-                    OverlayItem(id: "demo_circle", kind: .circle, x: cx + 210, y: cy - 35, w: 68, h: 68, label: "Target Button", color: .emerald, ttlMs: 4000),
-                    OverlayItem(id: "demo_arrow", kind: .arrow, x: cx - 220, y: cy + 80, toX: cx - 150, toY: cy + 12, label: "Step 1", color: .amber, ttlMs: 4000),
-                    OverlayItem(id: "demo_cursor", kind: .cursor, x: cx + 210, y: cy - 35, label: "Skywatch", color: .sky, ttlMs: 3200),
-                    OverlayItem(id: "demo_ripple", kind: .ripple, x: cx + 210, y: cy - 35, color: .sky, ttlMs: 800)
-                ],
-                replace: true
-            )
-        )
     }
 }

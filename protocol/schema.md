@@ -1,6 +1,6 @@
-# Skywatch Local Wire Protocol (v1)
+# Skywatch Local Wire Protocol (v2 — Commercial)
 
-Communication between `SkywatchApp` (Swift macOS shell) and `skywatch-brain` (Python sidecar) runs over a single localhost WebSocket:
+Communication between `SkywatchApp` (Swift macOS shell) and `skywatch-brain` (Python sidecar) runs over a single authenticated localhost WebSocket:
 
 ```text
 ws://127.0.0.1:<port>/ws?token=<ephemeral_hex_token>
@@ -8,66 +8,51 @@ ws://127.0.0.1:<port>/ws?token=<ephemeral_hex_token>
 
 ## 1. Epoch & Staleness Semantics
 
-Every stateful control message and binary media frame carries an `epoch_id` (`uint16` / `int`, monotonically increasing per session).
-
-- `epoch_id` increments whenever:
-  - the user presses `Esc` or moves the physical mouse during active execution (`user.interrupt`),
-  - the user starts speaking (barge-in) or submits a new overriding text instruction,
-  - the session mode switches or the user cancels a pending confirmation.
-- Both Swift (`InputExecutor`) and Python (`SessionState`) reject or drop any `action.execute`, `confirm.request`, or stale tool result whose `epoch_id < current_epoch_id`.
+Every stateful control frame and binary media frame carries a monotonically increasing `epoch_id`.
+- `epoch_id` increments on `Esc`, physical mouse takeover, HUD stop, voice barge-in, new user command, or mode switch.
+- Any `action.execute`, `confirm.request`, or tool result with `epoch_id < current_epoch_id` is discarded immediately.
 
 ## 2. Text Control Frames (UTF-8 JSON)
 
-All JSON frames share a common envelope:
-
+Envelope:
 ```json
-{
-  "type": "string",
-  "epoch_id": 1,
-  "ts_ms": 1766475600000,
-  "payload": {}
-}
+{ "type": "string", "epoch_id": 1, "ts_ms": 1766475600000, "payload": {} }
 ```
 
 ### Swift -> Brain
 
 | `type` | `payload` | Description |
 | :--- | :--- | :--- |
-| `session.hello` | `{ "screen": { "width": 1728, "height": 1117, "scale": 2.0 }, "provider": "gemini", "mode": "act", "pacing": "balanced" }` | Initial handshake & display logical geometry |
-| `user.text` | `{ "text": "..." }` | Typed user command from HUD |
-| `user.interrupt` | `{ "reason": "esc\|physical_mouse\|hud_stop\|barge_in" }` | Hard interrupt; Swift already bumped `epoch_id` |
-| `ui.config` | `{ "provider": "gemini\|openai", "mode": "guide\|act", "pacing": "deliberate\|balanced\|fast", "mic_enabled": true, "screen_enabled": true }` | Live configuration update from HUD |
-| `ax.snapshot` | `{ "app_name": "...", "bundle_id": "...", "window_title": "...", "window_frame": {...}, "elements": [ ... ] }` | Active window AXUIElement tree snapshot |
-| `action.result` | `{ "action_id": "...", "ok": true, "error": null }` | Result of an executed OS action |
-| `confirm.decision` | `{ "confirm_id": "...", "approved": true }` | User response to ConfirmSheet |
+| `session.hello` | `{ "screen": {...}, "displays": [...], "provider": "gemini", "mode": "act", "pacing": "balanced" }` | Handshake with multi-display logical geometry |
+| `user.text` | `{ "text": "...", "use_planner": false }` | Typed command from HUD (optionally forcing multi-step Planner) |
+| `user.interrupt` | `{ "reason": "esc\|physical_mouse\|hud_stop\|barge_in" }` | Hard interrupt |
+| `ui.config` | `{ "provider": "gemini\|openai", "mode": "guide\|act", "pacing": "deliberate\|balanced\|fast", "mic_enabled": true, "screen_enabled": true, "planner_enabled": true }` | Live session controls |
+| `settings.get` | `{}` | Fetch redacted settings & diagnostics |
+| `settings.update` | `{ "gemini_api_key": "...", "openai_api_key": "...", "default_provider": "...", "gemini_live_model": "...", "gemini_vision_model": "...", "openai_realtime_model": "...", "openai_vision_model": "...", "planner_enabled": true, "privacy_blocked_apps": [...] }` | Persist settings to `brain/.env` (chmod 600) and hot-reload providers |
+| `ax.snapshot` | `{ "app_name": "...", "bundle_id": "...", "window_title": "...", "window_frame": {...}, "elements": [...] }` | Active window AXUIElement tree |
+| `action.result` | `{ "action_id": "...", "ok": true, "error": null, "post_ax": {...}, "ui_changed": true, "output": null }` | Action result + closed-loop post-action observation |
+| `confirm.decision` | `{ "confirm_id": "...", "approved": true }` | User confirmation response |
 
 ### Brain -> Swift
 
 | `type` | `payload` | Description |
 | :--- | :--- | :--- |
-| `session.ready` | `{ "provider": "gemini", "available_providers": ["gemini", "openai"], "model": "..." }` | Brain ready acknowledgement |
-| `hud.status` | `{ "state": "idle\|listening\|watching\|thinking\|acting\|confirming\|paused\|error", "message": "...", "transcript": "...", "agent_text": "...", "latency_ms": 120 }` | Live HUD state & captions |
-| `overlay.draw` | `{ "items": [ { "id": "...", "kind": "box\|circle\|arrow\|cursor\|ripple\|badge", "x": 100, "y": 200, "w": 80, "h": 32, "to_x": null, "to_y": null, "label": "...", "color": "sky\|amber\|emerald\|rose", "ttl_ms": 3500 } ], "replace": false }` | Render overlay annotations in logical screen coordinates (top-left origin) |
-| `overlay.clear` | `{ "ids": null }` | Clear specific overlay IDs or all overlays when `ids` is null |
-| `action.execute` | `{ "action_id": "...", "kind": "click\|double_click\|right_click\|move\|drag\|scroll\|type_text\|hotkey\|open_app\|wait", "x": 100, "y": 200, "to_x": null, "to_y": null, "dx": 0, "dy": 0, "text": null, "keys": [], "app_name": null, "ms": 0, "preview_ms": 150 }` | Execute synthetic OS event if `epoch_id` matches |
-| `confirm.request` | `{ "confirm_id": "...", "title": "...", "reason": "...", "risk": "high\|medium", "target_rect": { "x": 0, "y": 0, "w": 0, "h": 0 }, "action_summary": "..." }` | Show interactive confirmation gate on Overlay |
-| `capture.request_hd` | `{ "request_id": "...", "roi": null \| { "x": 0, "y": 0, "w": 400, "h": 300 } }` | Request an on-demand 1:1 HD screenshot or ROI crop + fresh AX snapshot |
-| `audio.flush` | `{}` | Immediately drop queued downlink TTS audio (on barge-in) |
+| `session.ready` | `{ "provider": "gemini", "available_providers": ["gemini", "openai"], "model": "...", "has_gemini_key": true, "has_openai_key": true, "planner_enabled": true }` | Handshake ack + capability flags |
+| `settings.state` | `{ "has_gemini_key": true, "has_openai_key": false, "gemini_key_hint": "AIza...9x", "openai_key_hint": "", "default_provider": "gemini", "gemini_live_model": "...", "gemini_vision_model": "...", "openai_realtime_model": "...", "openai_vision_model": "...", "planner_enabled": true, "privacy_blocked_apps": [...], "audit_log_path": "..." }` | Redacted settings snapshot for Preferences UI |
+| `hud.status` | `{ "state": "...", "message": "...", "transcript": "...", "agent_text": "...", "latency_ms": 120, "metrics": { "ax_hits": 4, "som_hits": 1, "vision_hits": 0, "frames_sent": 12, "actions_ok": 5 } }` | Live HUD state, captions, and diagnostics |
+| `plan.update` | `{ "plan_id": "...", "goal": "...", "status": "running\|done\|failed\|cancelled", "steps": [ { "id": "1", "title": "...", "status": "pending\|in_progress\|done\|failed\|skipped", "detail": "...", "source": "ax\|som\|vision_hd\|applescript\|planner" } ] }` | Live Slow-Brain multi-step execution timeline |
+| `activity.event` | `{ "id": "...", "ts_ms": 0, "role": "user\|agent\|tool\|safety\|system", "title": "...", "detail": "...", "badge": "AX\|SoM\|Confirm\|OK\|Err" }` | Structured event for HUD Activity Feed |
+| `overlay.draw` | `{ "items": [...], "replace": false, "edge_state": "idle\|watching\|guiding\|acting\|confirming" }` | Multi-display overlay annotations & ambient edge glow |
+| `overlay.clear` | `{ "ids": null }` | Clear overlays |
+| `action.execute` | `{ "action_id": "...", "kind": "click\|double_click\|right_click\|move\|drag\|scroll\|type_text\|hotkey\|open_app\|open_url\|applescript\|clipboard_read\|clipboard_write\|wait", ... }` | Execute native macOS action + return closed-loop observation |
+| `confirm.request` | `{ "confirm_id": "...", "title": "...", "reason": "...", "risk": "medium\|high", "target_rect": {...}, "action_summary": "..." }` | Show interactive confirmation gate |
+| `capture.request_hd` | `{ "request_id": "...", "roi": null \| {...} }` | Request on-demand 1:1 HD / ROI screenshot + fresh AX snapshot |
+| `audio.flush` | `{}` | Flush queued downlink TTS audio immediately |
 
 ## 3. Binary Media Frames
 
-Every binary WebSocket frame starts with a 4-byte big-endian header:
-
-```text
-Byte 0: frame_type (uint8)
-Byte 1: flags      (uint8)
-Byte 2..3: epoch_id (uint16, big-endian)
-Byte 4..N: payload
-```
-
-| `frame_type` | Direction | Payload Format |
-| :--- | :--- | :--- |
-| `0x01` | Swift -> Brain | Microphone audio: 16 kHz, 16-bit signed LE PCM, mono |
-| `0x02` | Swift -> Brain | Live screen stream frame: throttled JPEG (max width 1280px, redaction applied) |
-| `0x03` | Swift -> Brain | On-demand HD / ROI frame: UTF-8 JSON metadata header length (`uint16` BE) + JSON `{ "request_id", "origin_x", "origin_y", "logical_w", "logical_h" }` + JPEG bytes |
-| `0x11` | Brain -> Swift | Agent voice output: 24 kHz, 16-bit signed LE PCM, mono |
+4-byte big-endian header: `[frame_type: uint8, flags: uint8, epoch_id: uint16]`:
+- `0x01`: Mic PCM16 (16 kHz mono, Swift -> Brain)
+- `0x02`: Live screen JPEG (Swift -> Brain)
+- `0x03`: On-demand HD/ROI frame: `[meta_len: uint16 BE][meta JSON][JPEG bytes]` (Swift -> Brain)
+- `0x11`: Agent TTS PCM16 (24 kHz mono, Brain -> Swift)

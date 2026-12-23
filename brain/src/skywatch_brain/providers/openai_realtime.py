@@ -1,0 +1,323 @@
+from __future__ import annotations
+
+import array
+import asyncio
+import base64
+import json
+import logging
+import time
+from typing import Any
+
+import websockets
+from openai import AsyncOpenAI
+
+from ..config import Settings
+from ..grounding import parse_normalized_box_json
+from ..protocol import HDFrameMetadata, WireRect
+from ..tools import SYSTEM_PROMPT, TOOL_SPECS
+from .base import LiveProvider, ProviderCallbacks
+
+logger = logging.getLogger("skywatch.openai")
+
+
+def upsample_pcm16_16k_to_24k(pcm_bytes: bytes) -> bytes:
+    """Lightweight 3:2 linear resampler (16kHz -> 24kHz mono signed Int16 LE)."""
+    if len(pcm_bytes) < 4:
+        return pcm_bytes
+    src = array.array("h")
+    src.frombytes(pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)])
+    n = len(src)
+    if n < 2:
+        return pcm_bytes
+
+    out_len = (n * 3) // 2
+    dst = array.array("h", [0] * out_len)
+    for j in range(out_len):
+        pos = (j * 2.0) / 3.0
+        idx = int(pos)
+        frac = pos - idx
+        if idx + 1 < n:
+            val = src[idx] * (1.0 - frac) + src[idx + 1] * frac
+        else:
+            val = src[-1]
+        dst[j] = max(-32768, min(32767, round(val)))
+    return dst.tobytes()
+
+
+class OpenAIRealtimeProvider(LiveProvider):
+    name = "openai"
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.model = settings.skywatch_openai_realtime_model
+        self.vision_model = settings.skywatch_openai_vision_model
+        self._client = AsyncOpenAI(api_key=settings.openai_api_key)
+        self._callbacks: ProviderCallbacks | None = None
+        self._ws: Any = None
+        self._runner_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._send_lock = asyncio.Lock()
+        self._latest_jpeg: bytes | None = None
+        self._last_image_sent_ts: float = 0.0
+        self._agent_text_buf: str = ""
+
+    async def start(self, callbacks: ProviderCallbacks) -> None:
+        self._callbacks = callbacks
+        self._stop_event.clear()
+        self._runner_task = asyncio.create_task(self._session_loop(), name="openai-realtime-loop")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._ws:
+            try:
+                await self._ws.close()
+            except Exception as exc:
+                logger.debug("OpenAI ws close error: %s", exc)
+        if self._runner_task:
+            self._runner_task.cancel()
+            try:
+                await self._runner_task
+            except asyncio.CancelledError:
+                pass
+            self._runner_task = None
+        self._ws = None
+
+    async def send_audio_pcm16(self, pcm_16khz: bytes) -> None:
+        ws = self._ws
+        if not ws or not pcm_16khz:
+            return
+        pcm_24k = upsample_pcm16_16k_to_24k(pcm_16khz)
+        b64 = base64.b64encode(pcm_24k).decode("ascii")
+        await self._send_json({"type": "input_audio_buffer.append", "audio": b64})
+
+    async def send_video_jpeg(self, jpeg: bytes) -> None:
+        self._latest_jpeg = jpeg
+        # Throttled background visual context update every ~4 seconds if connected
+        now = time.monotonic()
+        if self._ws and (now - self._last_image_sent_ts) >= 4.0:
+            self._last_image_sent_ts = now
+            await self._attach_screen_context(jpeg)
+
+    async def send_text(self, text: str, ax_summary: str | None = None) -> None:
+        if not self._ws:
+            if self._callbacks:
+                await self._callbacks.on_status("error", "OpenAI Realtime session is still connecting...")
+            return
+
+        content: list[dict[str, Any]] = []
+        if self._latest_jpeg:
+            b64 = base64.b64encode(self._latest_jpeg).decode("ascii")
+            content.append(
+                {
+                    "type": "input_image",
+                    "image_url": f"data:image/jpeg;base64,{b64}",
+                }
+            )
+            self._last_image_sent_ts = time.monotonic()
+
+        prompt_text = text
+        if ax_summary:
+            prompt_text = f"{text}\n\n[Active macOS Window Accessibility Tree]\n{ax_summary}"
+        content.append({"type": "input_text", "text": prompt_text})
+
+        await self._send_json(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": content,
+                },
+            }
+        )
+        await self._send_json({"type": "response.create"})
+
+    async def interrupt(self, reason: str) -> None:
+        if not self._ws:
+            return
+        await self._send_json({"type": "response.cancel"})
+
+    async def locate_in_hd_frame(
+        self,
+        jpeg: bytes,
+        target: str,
+        meta: HDFrameMetadata,
+    ) -> WireRect | None:
+        try:
+            b64 = base64.b64encode(jpeg).decode("ascii")
+            prompt = (
+                f'Locate the exact UI element described as: "{target}". '
+                'Return ONLY JSON: {"found": true, "box_2d": [ymin, xmin, ymax, xmax]} '
+                "with integer coordinates normalized to 0..1000. "
+                'If not visible, return {"found": false, "box_2d": [0, 0, 0, 0]}.'
+            )
+            resp = await self._client.chat.completions.create(
+                model=self.vision_model,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"},
+                            },
+                        ],
+                    }
+                ],
+            )
+            text = resp.choices[0].message.content or ""
+            return parse_normalized_box_json(text, meta)
+        except Exception as exc:
+            logger.warning("OpenAI HD grounding failed: %s", exc)
+            return None
+
+    async def _attach_screen_context(self, jpeg: bytes) -> None:
+        b64 = base64.b64encode(jpeg).decode("ascii")
+        await self._send_json(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": f"data:image/jpeg;base64,{b64}",
+                        }
+                    ],
+                },
+            }
+        )
+
+    async def _send_json(self, obj: dict[str, Any]) -> None:
+        ws = self._ws
+        if not ws:
+            return
+        async with self._send_lock:
+            try:
+                await ws.send(json.dumps(obj, ensure_ascii=False))
+            except Exception as exc:
+                logger.debug("OpenAI send_json error: %s", exc)
+
+    async def _session_loop(self) -> None:
+        callbacks = self._callbacks
+        if not callbacks:
+            return
+
+        url = f"wss://api.openai.com/v1/realtime?model={self.model}"
+        headers = {
+            "Authorization": f"Bearer {self.settings.openai_api_key}",
+            "OpenAI-Beta": "realtime=v1",
+        }
+        tools_payload = [
+            {
+                "type": "function",
+                "name": spec["name"],
+                "description": spec["description"],
+                "parameters": spec["parameters"],
+            }
+            for spec in TOOL_SPECS
+        ]
+
+        while not self._stop_event.is_set():
+            try:
+                await callbacks.on_status("watching", f"Connecting OpenAI Realtime ({self.model})...")
+                async with websockets.connect(url, additional_headers=headers, max_size=16 * 1024 * 1024) as ws:
+                    self._ws = ws
+                    await self._send_json(
+                        {
+                            "type": "session.update",
+                            "session": {
+                                "modalities": ["audio", "text"],
+                                "instructions": SYSTEM_PROMPT,
+                                "voice": "alloy",
+                                "input_audio_format": "pcm16",
+                                "output_audio_format": "pcm16",
+                                "turn_detection": {
+                                    "type": "server_vad",
+                                    "interrupt_response": True,
+                                },
+                                "tools": tools_payload,
+                                "tool_choice": "auto",
+                            },
+                        }
+                    )
+                    await callbacks.on_status("listening", f"OpenAI Realtime ready ({self.model})")
+
+                    async for raw in ws:
+                        if self._stop_event.is_set():
+                            break
+                        if isinstance(raw, str):
+                            await self._handle_event(json.loads(raw), callbacks)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._ws = None
+                logger.exception("OpenAI Realtime session error")
+                await callbacks.on_status("error", f"OpenAI Realtime disconnected: {exc}")
+                await asyncio.sleep(2.0)
+
+        self._ws = None
+
+    async def _handle_event(self, event: dict[str, Any], callbacks: ProviderCallbacks) -> None:
+        ev_type = event.get("type", "")
+
+        if ev_type == "input_audio_buffer.speech_started":
+            await callbacks.on_barge_in()
+            return
+
+        if ev_type in {"response.audio.delta", "response.output_audio.delta"}:
+            delta = event.get("delta")
+            if delta:
+                await callbacks.on_audio_pcm16(base64.b64decode(delta))
+            return
+
+        if ev_type in {"response.audio_transcript.delta", "response.output_audio_transcript.delta", "response.text.delta"}:
+            delta = event.get("delta", "")
+            if delta:
+                self._agent_text_buf += delta
+                await callbacks.on_agent_text(self._agent_text_buf)
+            return
+
+        if ev_type in {"response.done", "response.audio_transcript.done"}:
+            if ev_type == "response.done":
+                self._agent_text_buf = ""
+                await callbacks.on_status("listening", "Listening...")
+            return
+
+        if ev_type == "conversation.item.input_audio_transcription.completed":
+            tr = event.get("transcript")
+            if tr:
+                await callbacks.on_user_transcript(tr)
+            return
+
+        if ev_type == "response.function_call_arguments.done":
+            call_id = event.get("call_id", "")
+            name = event.get("name", "")
+            raw_args = event.get("arguments", "{}")
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except json.JSONDecodeError:
+                args = {}
+
+            result = await callbacks.on_tool_call(call_id, name, args)
+            await self._send_json(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps(result, ensure_ascii=False),
+                    },
+                }
+            )
+            await self._send_json({"type": "response.create"})
+            return
+
+        if ev_type == "error":
+            err = event.get("error", {})
+            msg = err.get("message", str(err))
+            await callbacks.on_status("error", f"OpenAI error: {msg}")

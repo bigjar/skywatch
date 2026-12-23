@@ -1,0 +1,18 @@
+# Python
+brain/.venv/
+brain/.env
+brain/__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Swift / macOS
+macos/.build/
+macos/.swiftpm/
+build/
+*.xcodeproj/xcuserdata/
+.DS_Store
+
+# Logs & scratch
+*.log

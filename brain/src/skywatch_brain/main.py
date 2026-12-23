@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from websockets.asyncio.server import ServerConnection, serve
+
+from .config import Settings
+from .grounding import PrecisionGrounder, summarize_ax_tree
+from .protocol import (
+    AXWindowSnapshot,
+    BinaryFrameType,
+    ScreenGeometry,
+    WireRect,
+    decode_binary_frame,
+    decode_hd_frame,
+    encode_binary_frame,
+    encode_envelope,
+)
+from .providers import (
+    GeminiLiveProvider,
+    LiveProvider,
+    MockProvider,
+    OpenAIRealtimeProvider,
+    ProviderCallbacks,
+)
+from .state import SessionState
+from .tools import ToolExecutor
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("skywatch.brain")
+
+
+class BrainSession:
+    def __init__(self, ws: ServerConnection, settings: Settings) -> None:
+        self.ws = ws
+        self.settings = settings
+        self.state = SessionState(provider=settings.skywatch_default_provider)
+        self._provider: LiveProvider | None = None
+        self._ws_send_lock = asyncio.Lock()
+
+        self.grounder = PrecisionGrounder(
+            state=self.state,
+            request_hd_fn=self._request_hd_capture,
+            vision_locator_fn=self._locate_in_hd_frame,
+        )
+        self.tools = ToolExecutor(
+            state=self.state,
+            grounder=self.grounder,
+            send_control=self.send_control,
+        )
+
+    async def run(self) -> None:
+        try:
+            async for message in self.ws:
+                if isinstance(message, bytes):
+                    await self._handle_binary(message)
+                elif isinstance(message, str):
+                    await self._handle_text(message)
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        self.state.bump_epoch(reason="disconnect")
+        if self._provider:
+            await self._provider.stop()
+            self._provider = None
+
+    async def send_control(self, msg_type: str, payload: dict[str, Any]) -> None:
+        raw = encode_envelope(msg_type, self.state.epoch_id, payload)
+        async with self._ws_send_lock:
+            try:
+                await self.ws.send(raw)
+            except Exception as exc:
+                logger.debug("WS send_control failed: %s", exc)
+
+    async def send_audio(self, pcm_24khz: bytes) -> None:
+        frame = encode_binary_frame(BinaryFrameType.AGENT_PCM16, self.state.epoch_id, pcm_24khz)
+        async with self._ws_send_lock:
+            try:
+                await self.ws.send(frame)
+            except Exception as exc:
+                logger.debug("WS send_audio failed: %s", exc)
+
+    async def _request_hd_capture(self, request_id: str, roi: WireRect | None) -> None:
+        await self.send_control(
+            "capture.request_hd",
+            {
+                "request_id": request_id,
+                "roi": roi.model_dump() if roi else None,
+            },
+        )
+
+    async def _locate_in_hd_frame(self, jpeg: bytes, target: str, meta: Any) -> WireRect | None:
+        if self._provider:
+            return await self._provider.locate_in_hd_frame(jpeg, target, meta)
+        return None
+
+    async def _switch_provider(self, provider_name: str) -> None:
+        if self._provider:
+            await self._provider.stop()
+            self._provider = None
+
+        self.state.provider = provider_name
+        provider = self._build_provider(provider_name)
+        self._provider = provider
+
+        callbacks = ProviderCallbacks(
+            on_audio_pcm16=self.send_audio,
+            on_agent_text=lambda txt: self.send_control("hud.status", {"state": "acting", "agent_text": txt}),
+            on_user_transcript=lambda txt: self.send_control("hud.status", {"state": "listening", "transcript": txt}),
+            on_barge_in=self._handle_barge_in,
+            on_status=lambda st, msg: self.send_control("hud.status", {"state": st, "message": msg}),
+            on_tool_call=self._handle_tool_call,
+        )
+        await provider.start(callbacks)
+        await self.send_control(
+            "session.ready",
+            {
+                "provider": provider.name,
+                "available_providers": self.settings.available_providers(),
+                "model": provider.model,
+            },
+        )
+
+    def _build_provider(self, provider_name: str) -> LiveProvider:
+        if provider_name == "gemini" and self.settings.gemini_api_key:
+            return GeminiLiveProvider(self.settings)
+        if provider_name == "openai" and self.settings.openai_api_key:
+            return OpenAIRealtimeProvider(self.settings)
+
+        # Fallback to whichever key exists, or offline demo mode
+        if self.settings.gemini_api_key:
+            return GeminiLiveProvider(self.settings)
+        if self.settings.openai_api_key:
+            return OpenAIRealtimeProvider(self.settings)
+        return MockProvider(reason=f"Missing API key for '{provider_name}'")
+
+    async def _handle_barge_in(self) -> None:
+        self.state.bump_epoch(reason="barge_in")
+        await self.send_control("audio.flush", {})
+        await self.send_control("hud.status", {"state": "listening", "message": "Listening (barge-in)..."})
+
+    async def _handle_tool_call(self, call_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        epoch = self.state.epoch_id
+        logger.info("Tool call [%s] %s(%s) epoch=%d", call_id, name, args, epoch)
+        res = await self.tools.execute(name, args, epoch_id=epoch)
+        latency = res.get("latency_ms")
+        await self.send_control(
+            "hud.status",
+            {
+                "state": "watching" if res.get("ok") else "paused",
+                "message": f"{name}: {'ok' if res.get('ok') else res.get('error')}",
+                "latency_ms": latency,
+            },
+        )
+        return res
+
+    async def _handle_text(self, raw: str) -> None:
+        try:
+            env = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+
+        msg_type = env.get("type", "")
+        epoch_id = int(env.get("epoch_id", self.state.epoch_id))
+        payload = env.get("payload") or {}
+
+        if msg_type == "session.hello":
+            if "screen" in payload:
+                self.state.screen = ScreenGeometry.model_validate(payload["screen"])
+            self.state.mode = str(payload.get("mode", self.state.mode))
+            self.state.pacing = str(payload.get("pacing", self.state.pacing))
+            requested = str(payload.get("provider", self.settings.skywatch_default_provider))
+            await self._switch_provider(requested)
+            return
+
+        if msg_type == "ui.config":
+            self.state.mode = str(payload.get("mode", self.state.mode))
+            self.state.pacing = str(payload.get("pacing", self.state.pacing))
+            self.state.mic_enabled = bool(payload.get("mic_enabled", self.state.mic_enabled))
+            self.state.screen_enabled = bool(payload.get("screen_enabled", self.state.screen_enabled))
+            requested = str(payload.get("provider", self.state.provider))
+            if requested != self.state.provider:
+                await self._switch_provider(requested)
+            return
+
+        if msg_type == "user.interrupt":
+            reason = str(payload.get("reason", "user"))
+            self.state.bump_epoch(new_epoch=epoch_id, reason=reason)
+            await self.send_control("audio.flush", {})
+            if self._provider:
+                await self._provider.interrupt(reason)
+            return
+
+        if msg_type == "user.text":
+            text = str(payload.get("text", "")).strip()
+            if not text:
+                return
+            self.state.bump_epoch(new_epoch=epoch_id, reason="new_user_text")
+            if self._provider:
+                ax_summary = summarize_ax_tree(self.state.latest_ax, limit=45)
+                await self._provider.send_text(text, ax_summary=ax_summary)
+            return
+
+        if msg_type == "ax.snapshot":
+            try:
+                self.state.latest_ax = AXWindowSnapshot.model_validate(payload)
+            except Exception as exc:
+                logger.debug("Invalid ax.snapshot: %s", exc)
+            return
+
+        if msg_type == "action.result":
+            action_id = str(payload.get("action_id", ""))
+            self.state.resolve_action(action_id, payload)
+            return
+
+        if msg_type == "confirm.decision":
+            confirm_id = str(payload.get("confirm_id", ""))
+            approved = bool(payload.get("approved", False))
+            self.state.resolve_confirm(confirm_id, approved)
+            return
+
+    async def _handle_binary(self, data: bytes) -> None:
+        decoded = decode_binary_frame(data)
+        if not decoded:
+            return
+        frame_type, _flags, epoch_id, payload = decoded
+
+        if frame_type == BinaryFrameType.MIC_PCM16:
+            if self._provider and epoch_id >= self.state.epoch_id:
+                await self._provider.send_audio_pcm16(payload)
+            return
+
+        if frame_type == BinaryFrameType.SCREEN_JPEG:
+            self.state.latest_jpeg = payload
+            if self._provider:
+                await self._provider.send_video_jpeg(payload)
+            return
+
+        if frame_type == BinaryFrameType.HD_SCREEN_JPEG:
+            hd = decode_hd_frame(payload)
+            if hd:
+                meta, jpeg = hd
+                self.state.resolve_hd_frame(meta, jpeg)
+            return
+
+
+async def run_server(settings: Settings | None = None) -> None:
+    cfg = settings or Settings()
+
+    async def handler(ws: ServerConnection) -> None:
+        if cfg.skywatch_token:
+            parsed = urlparse(ws.request.path)
+            qs = parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0]
+            if token != cfg.skywatch_token:
+                logger.warning("Rejected unauthorized WS client.")
+                await ws.close(code=4401, reason="Unauthorized")
+                return
+
+        logger.info("Skywatch macOS client connected.")
+        session = BrainSession(ws, cfg)
+        await session.run()
+        logger.info("Skywatch macOS client disconnected.")
+
+    async with serve(handler, cfg.skywatch_host, cfg.skywatch_port, max_size=16 * 1024 * 1024):
+        logger.info(
+            "Skywatch Brain listening on ws://%s:%d/ws (providers=%s)",
+            cfg.skywatch_host,
+            cfg.skywatch_port,
+            cfg.available_providers() or ["demo"],
+        )
+        await asyncio.Future()
+
+
+def cli() -> None:
+    try:
+        asyncio.run(run_server())
+    except KeyboardInterrupt:
+        logger.info("Skywatch Brain stopped.")
+
+
+if __name__ == "__main__":
+    cli()

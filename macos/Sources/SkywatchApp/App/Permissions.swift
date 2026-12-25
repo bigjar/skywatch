@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import AVFoundation
 import CoreGraphics
+import ScreenCaptureKit
 
 enum PermissionManager {
     static func hasScreenRecording() -> Bool {
@@ -9,8 +10,16 @@ enum PermissionManager {
     }
 
     static func requestScreenRecording() {
+        // Trigger both legacy CG prompt and ScreenCaptureKit enumeration so macOS 15/26
+        // immediately pops the system prompt and auto-registers Skywatch in Privacy_ScreenCapture.
         CGRequestScreenCaptureAccess()
-        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        Task {
+            _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await MainActor.run {
+                openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            }
+        }
     }
 
     static func hasAccessibility() -> Bool {
@@ -20,7 +29,9 @@ enum PermissionManager {
     static func requestAccessibility() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
-        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        }
     }
 
     static func hasMicrophone() -> Bool {

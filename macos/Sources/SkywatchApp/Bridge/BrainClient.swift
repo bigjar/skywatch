@@ -176,11 +176,16 @@ final class BrainProcessManager {
             return
         }
 
-        let candidates = [
+        var candidates: [URL] = []
+        if let configuredPath = Bundle.main.object(forInfoDictionaryKey: "SkywatchBrainPath") as? String,
+           !configuredPath.isEmpty {
+            candidates.append(URL(fileURLWithPath: configuredPath))
+        }
+        candidates.append(contentsOf: [
             Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("brain"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("brain"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath).deletingLastPathComponent().appendingPathComponent("brain")
-        ]
+        ])
 
         guard let brainDir = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("pyproject.toml").path) }) else {
             NSLog("[Skywatch] Brain directory not found automatically; expecting external brain on port \(port)")

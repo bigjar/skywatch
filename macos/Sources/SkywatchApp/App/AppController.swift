@@ -455,6 +455,9 @@ final class AppController: ObservableObject {
             }
 
         case "audio.flush":
+            if header.epochId > currentEpoch {
+                currentEpoch = header.epochId
+            }
             audioIO.flushPlayback()
 
         case "confirm.request":

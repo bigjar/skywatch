@@ -2,10 +2,12 @@ import Foundation
 import AVFoundation
 
 final class AudioIO {
-    private let engine = AVAudioEngine()
+    private let inputEngine = AVAudioEngine()
+    private let outputEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+
     private var isMicRunning = false
-    private var isEngineStarted = false
+    private var isOutputStarted = false
 
     private let uplinkFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
     private let downlinkFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -18,8 +20,10 @@ final class AudioIO {
     var onAgentLevel: ((Double) -> Void)?
 
     init() {
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: downlinkFormat)
+        // Keep playback on a dedicated AVAudioEngine so toggling VoiceProcessing or
+        // Bluetooth/USB mic devices on Mac mini never breaks speaker playback or vice versa.
+        outputEngine.attach(playerNode)
+        outputEngine.connect(playerNode, to: outputEngine.mainMixerNode, format: downlinkFormat)
     }
 
     func startMic() {
@@ -29,34 +33,39 @@ final class AudioIO {
             return
         }
 
-        let inputNode = engine.inputNode
-        do {
-            try inputNode.setVoiceProcessingEnabled(true)
-        } catch {
-            NSLog("[Skywatch][Audio] Voice processing AEC unavailable: \(error.localizedDescription)")
-        }
+        inputEngine.stop()
+        inputEngine.reset()
 
+        let inputNode = inputEngine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            NSLog("[Skywatch][Audio] Invalid hardware mic format.")
+            NSLog("[Skywatch][Audio] Invalid hardware mic format: \(hwFormat)")
             return
         }
 
+        // Prepare a clean Float32 mono format matching hardware sample rate if multi-channel,
+        // then convert cleanly to 16kHz Int16 mono PCM.
         inputConverter = AVAudioConverter(from: hwFormat, to: uplinkFormat)
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { [weak self] buffer, _ in
             self?.processMicBuffer(buffer)
         }
 
-        ensureEngineStarted()
-        isMicRunning = true
-        NSLog("[Skywatch][Audio] Mic capture started (AEC enabled, 16kHz PCM16 + RMS metering).")
+        do {
+            inputEngine.prepare()
+            try inputEngine.start()
+            isMicRunning = true
+            NSLog("[Skywatch][Audio] Mic capture started (\(hwFormat.sampleRate)Hz, \(hwFormat.channelCount)ch -> 16kHz PCM16).")
+        } catch {
+            NSLog("[Skywatch][Audio] Failed to start inputEngine: \(error.localizedDescription)")
+        }
     }
 
     func stopMic() {
         guard isMicRunning else { return }
-        engine.inputNode.removeTap(onBus: 0)
+        inputEngine.inputNode.removeTap(onBus: 0)
+        inputEngine.stop()
         isMicRunning = false
         onMicLevel?(0.0)
     }
@@ -65,7 +74,7 @@ final class AudioIO {
         guard !data.isEmpty else { return }
         playbackQueue.async { [weak self] in
             guard let self else { return }
-            self.ensureEngineStarted()
+            self.ensureOutputStarted()
             if !self.playerNode.isPlaying {
                 self.playerNode.play()
             }
@@ -102,7 +111,7 @@ final class AudioIO {
             guard let self else { return }
             self.playerNode.stop()
             self.onAgentLevel?(0.0)
-            if self.isEngineStarted {
+            if self.isOutputStarted {
                 self.playerNode.play()
             }
         }
@@ -111,22 +120,64 @@ final class AudioIO {
     func shutdown() {
         stopMic()
         playerNode.stop()
-        engine.stop()
-        isEngineStarted = false
+        outputEngine.stop()
+        isOutputStarted = false
     }
 
-    private func ensureEngineStarted() {
-        guard !isEngineStarted else { return }
+    private func ensureOutputStarted() {
+        guard !isOutputStarted else { return }
         do {
-            try engine.start()
+            outputEngine.prepare()
+            try outputEngine.start()
             playerNode.play()
-            isEngineStarted = true
+            isOutputStarted = true
         } catch {
-            NSLog("[Skywatch][Audio] Failed to start AVAudioEngine: \(error.localizedDescription)")
+            NSLog("[Skywatch][Audio] Failed to start outputEngine: \(error.localizedDescription)")
         }
     }
 
     private func processMicBuffer(_ buffer: AVAudioPCMBuffer) {
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return }
+
+        // Fast, bulletproof software downmix + linear resample to 16kHz mono Int16 PCM
+        // (avoids AVAudioConverter edge-case failures on Mac mini multi-channel / Bluetooth mics).
+        if let floatChannels = buffer.floatChannelData {
+            let channels = Int(buffer.format.channelCount)
+            let srcRate = buffer.format.sampleRate
+            let dstRate = 16_000.0
+            let outCount = max(1, Int((Double(frameCount) * dstRate / srcRate).rounded()))
+
+            var pcm = [Int16](repeating: 0, count: outCount)
+            var sumSq: Double = 0
+
+            for j in 0..<outCount {
+                let srcPos = Double(j) * srcRate / dstRate
+                let i0 = min(frameCount - 1, Int(srcPos))
+                let i1 = min(frameCount - 1, i0 + 1)
+                let frac = Float(srcPos - Double(i0))
+
+                var sample: Float = 0
+                for ch in 0..<channels {
+                    let s0 = floatChannels[ch][i0]
+                    let s1 = floatChannels[ch][i1]
+                    sample += s0 * (1.0 - frac) + s1 * frac
+                }
+                sample /= Float(max(1, channels))
+                let clamped = max(-1.0, min(1.0, sample))
+                sumSq += Double(clamped * clamped)
+                pcm[j] = Int16(clamped * 32767.0)
+            }
+
+            let rms = sqrt(sumSq / Double(outCount))
+            onMicLevel?(min(1.0, rms * 5.5))
+
+            let data = pcm.withUnsafeBytes { Data($0) }
+            onMicPCM16?(data)
+            return
+        }
+
+        // Fallback to AVAudioConverter for non-float hardware buffers
         guard let converter = inputConverter else { return }
         let ratio = uplinkFormat.sampleRate / buffer.format.sampleRate
         let outFrames = AVAudioFrameCount(max(1, Int(Double(buffer.frameLength) * ratio) + 16))
@@ -157,10 +208,9 @@ final class AudioIO {
             sumSq += f * f
         }
         let rms = sqrt(sumSq / Double(max(1, count)))
-        onMicLevel?(min(1.0, rms * 5.0))
+        onMicLevel?(min(1.0, rms * 5.5))
 
-        let byteCount = count * MemoryLayout<Int16>.size
-        let data = Data(bytes: samples, count: byteCount)
+        let data = Data(bytes: samples, count: count * MemoryLayout<Int16>.size)
         onMicPCM16?(data)
     }
 }

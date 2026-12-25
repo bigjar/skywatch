@@ -66,6 +66,7 @@ class OpenAIRealtimeProvider(LiveProvider):
         self._last_image_sent_ts: float = 0.0
         self._screen_item_ids: deque[str] = deque()
         self._agent_text_buf: str = ""
+        self._response_active: bool = False
 
     async def start(self, callbacks: ProviderCallbacks) -> None:
         self._callbacks = callbacks
@@ -132,8 +133,9 @@ class OpenAIRealtimeProvider(LiveProvider):
         await self._send_json({"type": "response.create"})
 
     async def interrupt(self, reason: str) -> None:
-        if not self._ws:
+        if not self._ws or not self._response_active:
             return
+        self._response_active = False
         await self._send_json({"type": "response.cancel"})
 
     async def locate_in_hd_frame(
@@ -307,7 +309,17 @@ class OpenAIRealtimeProvider(LiveProvider):
             return
 
         if ev_type == "input_audio_buffer.speech_started":
+            logger.info("OpenAI VAD: speech_started")
             await callbacks.on_barge_in()
+            return
+
+        if ev_type == "input_audio_buffer.speech_stopped":
+            logger.info("OpenAI VAD: speech_stopped")
+            await callbacks.on_status("thinking", "正在思考…")
+            return
+
+        if ev_type == "response.created":
+            self._response_active = True
             return
 
         if ev_type in {"response.audio.delta", "response.output_audio.delta"}:
@@ -325,14 +337,16 @@ class OpenAIRealtimeProvider(LiveProvider):
 
         if ev_type in {"response.done", "response.audio_transcript.done"}:
             if ev_type == "response.done":
+                self._response_active = False
                 self._agent_text_buf = ""
-                await callbacks.on_status("listening", "Listening...")
+                await callbacks.on_status("listening", "正在聆听…")
             return
 
         if ev_type == "conversation.item.input_audio_transcription.completed":
             tr = event.get("transcript")
             if tr:
-                await callbacks.on_user_transcript(tr)
+                logger.info("OpenAI user transcript: %s", tr.strip())
+                await callbacks.on_user_transcript(tr.strip())
             return
 
         if ev_type == "response.function_call_arguments.done":

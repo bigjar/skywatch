@@ -51,6 +51,7 @@ class BrainSession:
         )
         self._provider: LiveProvider | None = None
         self._ws_send_lock = asyncio.Lock()
+        self._mic_chunks_received: int = 0
 
         self.grounder = PrecisionGrounder(
             state=self.state,
@@ -185,9 +186,12 @@ class BrainSession:
         return MockProvider(reason=f"Missing API key for '{provider_name}'")
 
     async def _handle_barge_in(self) -> None:
-        self.state.bump_epoch(reason="barge_in")
+        # Flush agent TTS immediately and cancel any active action/plan,
+        # while keeping epoch synced cleanly via audio.flush.
+        if self.state.active_plan_task or self.state.pending_actions:
+            self.state.bump_epoch(reason="barge_in")
         await self.send_control("audio.flush", {})
-        await self.send_control("hud.status", {"state": "listening", "message": "Listening (barge-in)..."})
+        await self.send_control("hud.status", {"state": "listening", "message": "正在听你说话…"})
 
     async def _handle_tool_call(self, call_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
         epoch = self.state.epoch_id
@@ -304,10 +308,14 @@ class BrainSession:
         decoded = decode_binary_frame(data)
         if not decoded:
             return
-        frame_type, _flags, epoch_id, payload = decoded
+        frame_type, _flags, _epoch_id, payload = decoded
 
         if frame_type == BinaryFrameType.MIC_PCM16:
-            if self._provider and epoch_id >= self.state.epoch_id:
+            # Never drop live user microphone audio based on epoch_id!
+            self._mic_chunks_received += 1
+            if self._mic_chunks_received == 1:
+                logger.info("Receiving live mic PCM16 stream from macOS client (%d bytes/chunk).", len(payload))
+            if self._provider:
                 await self._provider.send_audio_pcm16(payload)
             return
 

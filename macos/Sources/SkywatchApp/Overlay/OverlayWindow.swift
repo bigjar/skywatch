@@ -175,7 +175,7 @@ final class OverlayWindowController {
 
         let displays = DisplayTopology.allDisplays()
         for entry in displays {
-            let panel = NSPanel(
+            let panel = KeyablePanel(
                 contentRect: entry.screen.frame,
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,

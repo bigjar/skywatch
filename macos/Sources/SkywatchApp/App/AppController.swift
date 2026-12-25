@@ -28,7 +28,8 @@ final class AppController: ObservableObject {
     private let decoder = JSONDecoder()
 
     init() {
-        let port = Int(ProcessInfo.processInfo.environment["SKYWATCH_PORT"] ?? "8765") ?? 8765
+        let envPort = ProcessInfo.processInfo.environment["SKYWATCH_PORT"].flatMap(Int.init)
+        let port = envPort ?? LocalPortPicker.findFreePort()
         let token = ProcessInfo.processInfo.environment["SKYWATCH_TOKEN"] ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
         self.overlayController = OverlayWindowController(store: overlayStore)
@@ -192,8 +193,8 @@ final class AppController: ObservableObject {
             self?.openOnboarding()
         }
 
-        hudVM.onToggleExpand = { [weak self] expanded in
-            self?.hudController.resizeAndPosition(expanded: expanded, recenter: false)
+        hudVM.onHeightPreferenceChanged = { [weak self] in
+            self?.hudController.fitToContent(recenter: false)
         }
 
         overlayStore.onConfirmDecision = { [weak self] confirmId, approved in
@@ -279,7 +280,8 @@ final class AppController: ObservableObject {
 
     private func handleConnected() {
         hudVM.isConnected = true
-        hudVM.statusMessage = "Connected to Skywatch Brain"
+        hudVM.statusMessage = "已连接"
+        hudController.fitToContent(recenter: false)
 
         let displays = DisplayTopology.allDisplays().map { $0.descriptor }
         let hello = SessionHelloPayload(

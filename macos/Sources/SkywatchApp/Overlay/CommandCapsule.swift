@@ -1,6 +1,12 @@
 import SwiftUI
 import AppKit
 
+/// Borderless NSPanel subclass that properly accepts keyboard focus & IME input on macOS.
+final class KeyablePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 enum PermissionKind {
     case screenRecording
     case accessibility
@@ -10,9 +16,9 @@ enum PermissionKind {
 @MainActor
 final class HUDViewModel: ObservableObject {
     @Published var isConnected = false
-    @Published var isExpanded = true
+    @Published var showDetails = false
     @Published var state: String = "idle"
-    @Published var statusMessage: String = "Connecting to Skywatch Brain..."
+    @Published var statusMessage: String = "正在启动引擎…"
     @Published var transcript: String = ""
     @Published var agentText: String = ""
     @Published var latencyMs: Int? = nil
@@ -48,7 +54,7 @@ final class HUDViewModel: ObservableObject {
     var onClearOverlay: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onOpenOnboarding: (() -> Void)?
-    var onToggleExpand: ((Bool) -> Void)?
+    var onHeightPreferenceChanged: (() -> Void)?
 
     var liveAudioLevel: Double {
         max(micLevel, agentLevel)
@@ -62,274 +68,125 @@ final class HUDViewModel: ObservableObject {
         (settingsState?.hasGeminiKey ?? false) || (settingsState?.hasOpenaiKey ?? false)
     }
 
+    var isBusy: Bool {
+        ["thinking", "acting", "confirming"].contains(state) || (activePlan?.status == "running")
+    }
+
+    var hasSecondaryDrawer: Bool {
+        showDetails || activePlan != nil || !agentText.isEmpty || (!isConnected) || (!hasAnyAPIKey && settingsState != nil)
+    }
+
     func appendActivity(_ event: ActivityEventPayload) {
         activityFeed.append(event)
-        if activityFeed.count > 40 {
-            activityFeed.removeFirst(activityFeed.count - 40)
+        if activityFeed.count > 30 {
+            activityFeed.removeFirst(activityFeed.count - 30)
         }
     }
 }
 
 struct CommandCapsuleView: View {
     @ObservedObject var vm: HUDViewModel
-
-    private let quickPrompts = [
-        ("引导当前界面", false),
-        ("总结这个窗口内容", false),
-        ("规划多步任务", true)
-    ]
+    @FocusState private var isInputFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            compactHeaderBar
-
-            if vm.isExpanded {
-                Divider()
-                    .background(SkyTheme.hairline)
-                    .padding(.horizontal, 12)
-
-                expandedDrawerBody
+        VStack(spacing: 8) {
+            // Optional floating contextual card ABOVE the main input bar (clean Spotlight/Skydive feel)
+            if vm.hasSecondaryDrawer {
+                contextualCard
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
+
+            // Primary sleek single-row command bar (always crisp, minimal, directly typeable)
+            primaryInputBar
         }
-        .frame(width: vm.isExpanded ? 620 : 560)
-        .background(
-            ZStack {
-                VisualEffectBlur(material: .hudWindow)
-                SkyTheme.glassTint
-            }
-            .clipShape(RoundedRectangle(cornerRadius: vm.isExpanded ? 20 : 30, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: vm.isExpanded ? 20 : 30, style: .continuous)
-                    .strokeBorder(SkyTheme.hairline, lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(0.48), radius: 24, y: 12)
-        )
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: vm.isExpanded)
+        .frame(width: 580)
+        .animation(.spring(response: 0.25, dampingFraction: 0.86), value: vm.hasSecondaryDrawer)
+        .onChange(of: vm.hasSecondaryDrawer) { _, _ in
+            vm.onHeightPreferenceChanged?()
+        }
     }
 
-    // MARK: - Compact Pill Bar (Always Visible)
+    // MARK: - Primary Single-Row Spotlight Bar
 
-    private var compactHeaderBar: some View {
+    private var primaryInputBar: some View {
         HStack(spacing: 10) {
-            AcousticOrbView(
-                state: vm.state,
-                isConnected: vm.isConnected,
-                audioLevel: vm.liveAudioLevel
-            )
-
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(vm.isConnected ? headerTitle : "Reconnecting")
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(SkyTheme.textPrimary)
-                        .lineLimit(1)
-
-                    if let ms = vm.latencyMs {
-                        Text("\(ms)ms")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(SkyTheme.textSecondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(SkyTheme.surfaceElevated))
-                    }
-                }
-
-                Text(compactSubtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(SkyTheme.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            // Acoustic status orb (click toggles details)
+            Button(action: {
+                vm.showDetails.toggle()
+                vm.onHeightPreferenceChanged?()
+            }) {
+                AcousticOrbView(
+                    state: vm.state,
+                    isConnected: vm.isConnected,
+                    audioLevel: vm.liveAudioLevel
+                )
             }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .help("展开/收起状态与选项")
 
-            // Mic button
+            // Direct focusable input field
+            TextField(inputPlaceholder, text: $vm.inputText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundColor(SkyTheme.textPrimary)
+                .focused($isInputFocused)
+                .onSubmit(submit)
+
+            // Compact Mode Pill (引导 / 操控)
+            Button(action: {
+                vm.mode = (vm.mode == .act ? .guide : .act)
+                vm.onConfigChanged?()
+            }) {
+                HStack(spacing: 4) {
+                    Image(systemName: vm.mode == .guide ? "sparkles" : "cursorarrow.click.2")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(vm.mode == .guide ? "引导" : "操控")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundColor(vm.mode == .guide ? SkyTheme.emerald : SkyTheme.sky)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill((vm.mode == .guide ? SkyTheme.emerald : SkyTheme.sky).opacity(0.15))
+                )
+            }
+            .buttonStyle(.plain)
+            .help("切换模式：引导（只画框讲解）/ 操控（自动操作电脑）")
+
+            // Mic toggle
             Button(action: {
                 vm.micEnabled.toggle()
                 vm.onConfigChanged?()
             }) {
-                Image(systemName: vm.micEnabled ? "mic.fill" : "mic.slash")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(vm.micEnabled ? .black : SkyTheme.textPrimary)
-                    .frame(width: 28, height: 28)
+                Image(systemName: vm.micEnabled ? "mic.fill" : "mic")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(vm.micEnabled ? .black : SkyTheme.textSecondary)
+                    .frame(width: 30, height: 30)
                     .background(Circle().fill(vm.micEnabled ? SkyTheme.sky : SkyTheme.surfaceElevated))
             }
             .buttonStyle(.plain)
-            .help("Voice steering (AEC enabled)")
+            .help(vm.micEnabled ? "关闭语音对话" : "开启实时语音对话")
 
-            // Guide / Act compact switch
-            HStack(spacing: 2) {
-                modeChip(.guide, icon: "sparkles")
-                modeChip(.act, icon: "cursorarrow.click.2")
-            }
-            .padding(2)
-            .background(Capsule().fill(SkyTheme.surfaceSubtle))
-            .overlay(Capsule().strokeBorder(SkyTheme.hairline, lineWidth: 0.8))
-
-            // Setup indicator if missing permissions or keys
-            if !vm.allPermissionsGranted || !vm.hasAnyAPIKey {
-                Button(action: { vm.onOpenOnboarding?() }) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(SkyTheme.amber)
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(SkyTheme.amber.opacity(0.16)))
-                }
-                .buttonStyle(.plain)
-                .help("Complete Skywatch Setup")
-            }
-
-            // Expand/Collapse drawer
-            Button(action: {
-                vm.isExpanded.toggle()
-                vm.onToggleExpand?(vm.isExpanded)
-            }) {
-                Image(systemName: vm.isExpanded ? "chevron.down" : "chevron.up")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(SkyTheme.textSecondary)
-                    .frame(width: 26, height: 26)
-                    .background(Circle().fill(SkyTheme.surfaceElevated))
-            }
-            .buttonStyle(.plain)
-            .help(vm.isExpanded ? "Collapse to compact pill" : "Expand command studio")
-
-            // Emergency Stop
-            Button(action: { vm.onInterrupt?() }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 8.5))
-                    Text("Esc")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                }
-                .foregroundColor(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(SkyTheme.rose))
-            }
-            .buttonStyle(.plain)
-            .help("Emergency stop (Esc or move physical mouse)")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-    }
-
-    private func modeChip(_ target: AgentMode, icon: String) -> some View {
-        let selected = vm.mode == target
-        return Button(action: {
-            vm.mode = target
-            vm.onConfigChanged?()
-        }) {
-            HStack(spacing: 3) {
-                Image(systemName: icon)
-                    .font(.system(size: 10, weight: .semibold))
-                Text(target.displayName)
-                    .font(.system(size: 11, weight: .semibold))
-            }
-            .foregroundColor(selected ? .black : SkyTheme.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule().fill(selected ? (target == .guide ? SkyTheme.emerald : SkyTheme.sky) : Color.clear)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Expanded Studio Drawer
-
-    private var expandedDrawerBody: some View {
-        VStack(spacing: 10) {
-            // Active Slow-Brain Multi-Step Plan Timeline
-            if let plan = vm.activePlan {
-                PlanTimelineCard(plan: plan)
-            }
-
-            // Recent Activity / Caption Feed
-            if !vm.activityFeed.isEmpty {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 5) {
-                        ForEach(vm.activityFeed.suffix(6)) { ev in
-                            ActivityRowView(event: ev)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .frame(maxHeight: 110)
-            } else if vm.inputText.isEmpty {
-                // Quick prompt suggestions in empty state
-                HStack(spacing: 6) {
-                    ForEach(quickPrompts, id: \.0) { title, isPlan in
-                        Button(action: {
-                            if isPlan {
-                                vm.forcePlanNext = true
-                                vm.inputText = ""
-                            } else {
-                                vm.onSubmitText?(title, false)
-                            }
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: isPlan ? "list.bullet.indent" : "sparkle")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(isPlan ? SkyTheme.violet : SkyTheme.sky)
-                                Text(title)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(SkyTheme.textSecondary)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(SkyTheme.surfaceElevated))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Spacer()
-                }
-            }
-
-            // Input Row
-            HStack(spacing: 8) {
-                Button(action: { vm.forcePlanNext.toggle() }) {
+            // Send OR Stop button
+            if vm.isBusy {
+                Button(action: { vm.onInterrupt?() }) {
                     HStack(spacing: 4) {
-                        Image(systemName: "brain.head.profile")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Plan")
-                            .font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 9))
+                        Text("停止")
+                            .font(.system(size: 11.5, weight: .bold))
                     }
-                    .foregroundColor(vm.forcePlanNext ? .black : SkyTheme.textSecondary)
-                    .padding(.horizontal, 8)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(vm.forcePlanNext ? SkyTheme.violet : SkyTheme.surfaceElevated)
-                    )
+                    .background(Capsule().fill(SkyTheme.rose))
                 }
                 .buttonStyle(.plain)
-                .help("Route next command through Slow-Brain multi-step Planner")
-
-                TextField(
-                    vm.mode == .guide
-                        ? "Ask Skywatch to explain or point out anything on screen…"
-                        : "Tell Skywatch what to do (Enter to run, Option+Space to hide)…",
-                    text: $vm.inputText
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .foregroundColor(SkyTheme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(SkyTheme.surfaceElevated)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(SkyTheme.hairline, lineWidth: 0.8)
-                        )
-                )
-                .onSubmit(submit)
-
+                .help("立即停止当前操作 (Esc)")
+            } else {
                 Button(action: submit) {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 24))
+                        .font(.system(size: 25))
                         .foregroundColor(
                             vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty
                                 ? SkyTheme.textTertiary
@@ -337,93 +194,166 @@ struct CommandCapsuleView: View {
                         )
                 }
                 .buttonStyle(.plain)
-            }
-
-            // Footer Controls Bar
-            HStack(spacing: 8) {
-                // Provider switch
-                Picker("", selection: $vm.provider) {
-                    ForEach(AgentProvider.allCases) { p in
-                        Text(p.shortName).tag(p)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 122)
-                .onChange(of: vm.provider) { _, _ in vm.onConfigChanged?() }
-
-                // Screen live toggle
-                Button(action: {
-                    vm.screenEnabled.toggle()
-                    vm.onConfigChanged?()
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: vm.screenEnabled ? "eye.fill" : "eye.slash")
-                            .font(.system(size: 10.5))
-                        Text(vm.screenEnabled ? "Screen On" : "Screen Off")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundColor(vm.screenEnabled ? SkyTheme.emerald : SkyTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(SkyTheme.surfaceElevated))
-                }
-                .buttonStyle(.plain)
-
-                // Pacing menu
-                Menu {
-                    ForEach(ActionPacing.allCases) { pace in
-                        Button(action: {
-                            vm.pacing = pace
-                            vm.onConfigChanged?()
-                        }) {
-                            HStack {
-                                Text(pace.displayName)
-                                if vm.pacing == pace { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Demo Overlay") { vm.onTestOverlay?() }
-                    Button("Clear Overlays") { vm.onClearOverlay?() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 10.5))
-                        Text(vm.pacing.displayName)
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundColor(SkyTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(SkyTheme.surfaceElevated))
-                }
-                .menuStyle(.borderlessButton)
-
-                Spacer()
-
-                // Grounding telemetry pill
-                if vm.metrics.axHits + vm.metrics.somHits + vm.metrics.visionHits > 0 {
-                    Text("AX \(vm.metrics.axHits) · SoM \(vm.metrics.somHits)")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundColor(SkyTheme.textTertiary)
-                }
-
-                // Settings studio
-                Button(action: { vm.onOpenSettings?() }) {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(SkyTheme.textSecondary)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(SkyTheme.surfaceElevated))
-                }
-                .buttonStyle(.plain)
-                .help("Skywatch Preferences (⌘,)")
+                .disabled(vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+        .background(
+            ZStack {
+                VisualEffectBlur(material: .hudWindow)
+                SkyTheme.glassTint
+            }
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        vm.isBusy ? SkyTheme.sky.opacity(0.55) : SkyTheme.hairlineStrong,
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.45), radius: 22, y: 10)
+        )
+    }
+
+    // MARK: - Contextual Floating Card (Appears Only When Needed)
+
+    private var contextualCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Setup banner if API Key or Permissions missing
+            if !vm.isConnected {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(vm.statusMessage)
+                        .font(.system(size: 12))
+                        .foregroundColor(SkyTheme.textSecondary)
+                    Spacer()
+                }
+            } else if !vm.hasAnyAPIKey {
+                HStack(spacing: 10) {
+                    Image(systemName: "key.fill")
+                        .foregroundColor(SkyTheme.amber)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("尚未配置模型 API Key（当前为本地演示模式）")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(SkyTheme.textPrimary)
+                        Text("填入 Gemini 或 OpenAI Key 后即可实时看屏与语音操控")
+                            .font(.system(size: 11))
+                            .foregroundColor(SkyTheme.textSecondary)
+                    }
+                    Spacer()
+                    Button("立即配置") { vm.onOpenOnboarding?() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
+
+            // Active Multi-Step Plan Timeline
+            if let plan = vm.activePlan {
+                PlanTimelineCard(plan: plan)
+            }
+
+            // Agent reply text
+            if !vm.agentText.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11))
+                        .foregroundColor(SkyTheme.sky)
+                        .padding(.top, 2)
+                    Text(vm.agentText)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(SkyTheme.textPrimary)
+                        .lineLimit(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button(action: { vm.agentText = "" }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(SkyTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Clean secondary toolbar when user clicks the orb to expand controls
+            if vm.showDetails {
+                Divider().background(SkyTheme.hairline)
+
+                HStack(spacing: 8) {
+                    Picker("", selection: $vm.provider) {
+                        ForEach(AgentProvider.allCases) { p in
+                            Text(p.shortName).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 124)
+                    .onChange(of: vm.provider) { _, _ in vm.onConfigChanged?() }
+
+                    Button(action: { vm.forcePlanNext.toggle() }) {
+                        Label("多步规划", systemImage: "list.bullet.indent")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(vm.forcePlanNext ? .black : SkyTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(vm.forcePlanNext ? SkyTheme.violet : SkyTheme.surfaceElevated))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: {
+                        vm.screenEnabled.toggle()
+                        vm.onConfigChanged?()
+                    }) {
+                        Label(vm.screenEnabled ? "看屏中" : "已暂停看屏", systemImage: vm.screenEnabled ? "eye.fill" : "eye.slash")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(vm.screenEnabled ? SkyTheme.emerald : SkyTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(SkyTheme.surfaceElevated))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button("画框演示") { vm.onTestOverlay?() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(SkyTheme.sky)
+
+                    Button(action: { vm.onOpenSettings?() }) {
+                        Label("设置", systemImage: "gearshape")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(SkyTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(SkyTheme.surfaceElevated))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            ZStack {
+                VisualEffectBlur(material: .hudWindow)
+                SkyTheme.glassTint
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(SkyTheme.hairline, lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.38), radius: 18, y: 8)
+        )
+    }
+
+    private var inputPlaceholder: String {
+        if !vm.isConnected { return "正在连接本地引擎…" }
+        if !vm.hasAnyAPIKey { return "输入 'highlight 按钮名' 测试画框，或点上方「立即配置」…" }
+        return vm.mode == .guide
+            ? "问我屏幕上的任何问题，我画框指给你看…"
+            : "输入指令或直接开麦，让 Skywatch 帮你操作…"
     }
 
     private func submit() {
@@ -434,82 +364,48 @@ struct CommandCapsuleView: View {
         vm.forcePlanNext = false
         vm.onSubmitText?(trimmed, usePlan)
     }
-
-    private var headerTitle: String {
-        if let plan = vm.activePlan, plan.status == "running" {
-            let doneCount = plan.steps.filter { $0.status == "done" }.count
-            return "Plan \(doneCount)/\(plan.steps.count) · \(vm.state.capitalized)"
-        }
-        return "\(vm.provider.displayName) · \(vm.state.capitalized)"
-    }
-
-    private var compactSubtitle: String {
-        if !vm.agentText.isEmpty { return vm.agentText }
-        if !vm.transcript.isEmpty { return "You: \(vm.transcript)" }
-        return vm.statusMessage
-    }
 }
 
 private struct PlanTimelineCard: View {
     let plan: PlanUpdatePayload
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Image(systemName: "list.bullet.rectangle.portrait")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(SkyTheme.violet)
                 Text(plan.goal)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(SkyTheme.textPrimary)
                     .lineLimit(1)
                 Spacer()
-                Text(plan.status.uppercased())
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(planBadgeColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(planBadgeColor.opacity(0.16)))
+                Text(plan.status == "done" ? "已完成" : (plan.status == "running" ? "执行中" : "已停止"))
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(plan.status == "done" ? SkyTheme.emerald : SkyTheme.violet)
             }
 
             ForEach(plan.steps) { step in
-                HStack(spacing: 7) {
-                    stepIcon(step.status)
-                        .frame(width: 14)
+                HStack(spacing: 6) {
+                    stepIcon(step.status).frame(width: 14)
                     Text(step.title)
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundColor(step.status == "done" ? SkyTheme.textSecondary : SkyTheme.textPrimary)
-                        .strikethrough(step.status == "done", color: SkyTheme.textTertiary)
                         .lineLimit(1)
                     Spacer()
                     if let src = step.source, !src.isEmpty {
                         Text(src.uppercased())
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundColor(SkyTheme.sky)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(SkyTheme.sky.opacity(0.14)))
                     }
                 }
             }
         }
-        .padding(10)
+        .padding(9)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(SkyTheme.surfaceSubtle)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(SkyTheme.violet.opacity(0.32), lineWidth: 1)
-                )
         )
-    }
-
-    private var planBadgeColor: Color {
-        switch plan.status {
-        case "done": return SkyTheme.emerald
-        case "failed", "cancelled": return SkyTheme.rose
-        default: return SkyTheme.violet
-        }
     }
 
     @ViewBuilder
@@ -527,60 +423,18 @@ private struct PlanTimelineCard: View {
     }
 }
 
-private struct ActivityRowView: View {
-    let event: ActivityEventPayload
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(roleColor)
-                .frame(width: 6, height: 6)
-            Text(event.title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(SkyTheme.textPrimary)
-                .lineLimit(1)
-            if let detail = event.detail, !detail.isEmpty {
-                Text(detail)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(SkyTheme.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer()
-            if let badge = event.badge, !badge.isEmpty {
-                Text(badge)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundColor(roleColor)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(roleColor.opacity(0.14)))
-            }
-        }
-    }
-
-    private var roleColor: Color {
-        switch event.role {
-        case "user": return SkyTheme.sky
-        case "agent": return SkyTheme.emerald
-        case "safety": return SkyTheme.amber
-        case "tool": return SkyTheme.violet
-        default: return SkyTheme.textSecondary
-        }
-    }
-}
-
 // MARK: - Floating HUD Window Controller
 
 @MainActor
 final class HUDWindowController {
-    let window: NSPanel
+    let window: KeyablePanel
     private let viewModel: HUDViewModel
 
     init(viewModel: HUDViewModel) {
         self.viewModel = viewModel
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 270),
-            styleMask: [.borderless, .nonactivatingPanel],
+        let panel = KeyablePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 596, height: 180),
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
@@ -598,22 +452,20 @@ final class HUDWindowController {
         panel.contentView = hosting
 
         self.window = panel
-        resizeAndPosition(expanded: viewModel.isExpanded, recenter: true)
+        fitToContent(recenter: true)
     }
 
-    func resizeAndPosition(expanded: Bool, recenter: Bool = false) {
-        let targetW: CGFloat = expanded ? 632 : 572
-        let targetH: CGFloat = expanded ? 330 : 66
+    func fitToContent(recenter: Bool = false) {
+        let targetW: CGFloat = 596
+        let targetH: CGFloat = viewModel.hasSecondaryDrawer ? 220 : 66
 
         if recenter, let screen = NSScreen.main {
             let vf = screen.visibleFrame
-            let origin = NSPoint(x: vf.midX - targetW / 2, y: vf.minY + 24)
-            window.setFrame(NSRect(origin: origin, size: NSSize(width: targetW, height: targetH)), display: true, animate: true)
+            let origin = NSPoint(x: vf.midX - targetW / 2, y: vf.minY + 28)
+            window.setFrame(NSRect(origin: origin, size: NSSize(width: targetW, height: targetH)), display: true, animate: false)
         } else {
-            // Preserve bottom-center anchor when expanding/collapsing
             let cur = window.frame
-            let newX = cur.midX - targetW / 2
-            let newFrame = NSRect(x: newX, y: cur.minY, width: targetW, height: targetH)
+            let newFrame = NSRect(x: cur.midX - targetW / 2, y: cur.minY, width: targetW, height: targetH)
             window.setFrame(newFrame, display: true, animate: true)
         }
     }
@@ -627,7 +479,7 @@ final class HUDWindowController {
     }
 
     func show() {
-        window.orderFrontRegardless()
-        window.makeKey()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 }

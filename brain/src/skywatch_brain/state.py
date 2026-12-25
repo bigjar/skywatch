@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
-from .protocol import AXWindowSnapshot, DisplayDescriptor, HDFrameMetadata, ScreenGeometry
+from .protocol import AXWindowSnapshot, DisplayDescriptor, HDFrameMetadata, ScreenGeometry, WireRect
 
 
 @dataclass
@@ -30,6 +30,7 @@ class SessionState:
     epoch_id: int = 1
     screen: ScreenGeometry = field(default_factory=ScreenGeometry)
     displays: list[DisplayDescriptor] = field(default_factory=list)
+    active_capture_rect: WireRect | None = None
     provider: str = "gemini"
     mode: str = "act"  # "guide" | "act"
     pacing: str = "balanced"  # "deliberate" | "balanced" | "fast"

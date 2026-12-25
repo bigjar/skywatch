@@ -334,6 +334,14 @@ class BrainSession:
                 await self._provider.send_text(text, ax_summary=ax_summary)
             return
 
+        if msg_type == "display.active":
+            try:
+                self.state.active_capture_rect = WireRect.model_validate(payload)
+                logger.info("Active capture display updated: %s", self.state.active_capture_rect.model_dump())
+            except Exception as exc:
+                logger.debug("Invalid display.active: %s", exc)
+            return
+
         if msg_type == "ax.snapshot":
             try:
                 self.state.latest_ax = AXWindowSnapshot.model_validate(payload)

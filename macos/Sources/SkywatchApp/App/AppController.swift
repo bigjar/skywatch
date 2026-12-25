@@ -229,6 +229,13 @@ final class AppController: ObservableObject {
             }
         }
 
+        screenStreamer.onActiveDisplayChanged = { [weak self] rect in
+            guard let self else { return }
+            Task { @MainActor in
+                self.brainClient.sendEnvelope(type: "display.active", epochId: self.currentEpoch, payload: rect)
+            }
+        }
+
         audioIO.onMicPCM16 = { [weak self] pcm in
             guard let self else { return }
             Task { @MainActor in
@@ -399,6 +406,9 @@ final class AppController: ObservableObject {
         guard hudVM.isConnected, hudVM.screenEnabled || force else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let snap = AXTreeInspector.captureActiveWindowSnapshot() else { return }
+            if let wf = snap.windowFrame {
+                Task { await self?.screenStreamer.switchToDisplay(containing: wf.cgRect) }
+            }
             Task { @MainActor in
                 guard let self else { return }
                 self.brainClient.sendEnvelope(type: "ax.snapshot", epochId: self.currentEpoch, payload: snap)
@@ -576,6 +586,9 @@ final class AppController: ObservableObject {
                 }
             )
             self.safetyMonitor.isAgentActing = false
+            if let wf = outcome.postAx?.windowFrame {
+                await self.screenStreamer.switchToDisplay(containing: wf.cgRect)
+            }
             self.brainClient.sendEnvelope(
                 type: "action.result",
                 epochId: self.currentEpoch,

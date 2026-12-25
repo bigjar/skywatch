@@ -14,6 +14,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastLumaGrid: [UInt8]?
     private var lastSentTime: Date = .distantPast
     private var displayRect: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var isRunning = false
 
     private(set) var blockedBundleIDs: Set<String> = [
@@ -25,6 +26,23 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     ]
 
     var onFrameJPEG: ((Data) -> Void)?
+    var onActiveDisplayChanged: ((WireRect) -> Void)?
+
+    func switchToDisplay(containing globalRect: CGRect) async {
+        let center = CGPoint(x: globalRect.midX, y: globalRect.midY)
+        let displaysInfo: [(descriptor: DisplayDescriptor, cgRect: CGRect)] = await MainActor.run {
+            DisplayTopology.allDisplays().map { ($0.descriptor, $0.cgRect) }
+        }
+        guard let target = displaysInfo.first(where: { $0.cgRect.contains(center) }) else { return }
+        if target.descriptor.id != activeDisplayID {
+            NSLog("[Skywatch][Capture] Switching live stream to display \(target.descriptor.id) (\(target.cgRect))")
+            activeDisplayID = target.descriptor.id
+            if isRunning {
+                await stop()
+                await start()
+            }
+        }
+    }
 
     func updateBlockedApps(_ bundleIDs: [String]) async {
         let next = Set(bundleIDs)
@@ -45,13 +63,24 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let mainDisplayID = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
+            let displaysInfo: [(descriptor: DisplayDescriptor, cgRect: CGRect)] = await MainActor.run {
+                DisplayTopology.allDisplays().map { ($0.descriptor, $0.cgRect) }
+            }
+            let targetID = activeDisplayID
+            guard let display = content.displays.first(where: { $0.displayID == targetID })
+                ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first else {
                 NSLog("[Skywatch][Capture] No display available.")
                 return
             }
 
-            displayRect = CGRect(x: 0, y: 0, width: CGFloat(display.width), height: CGFloat(display.height))
+            activeDisplayID = display.displayID
+            if let matchedInfo = displaysInfo.first(where: { $0.descriptor.id == display.displayID }) {
+                displayRect = matchedInfo.cgRect
+            } else {
+                displayRect = CGRect(x: 0, y: 0, width: CGFloat(display.width), height: CGFloat(display.height))
+            }
+            onActiveDisplayChanged?(WireRect(displayRect))
 
             // Exclude Skywatch's own overlay/HUD AND user-configured privacy-blocked apps!
             let myPid = ProcessInfo.processInfo.processIdentifier

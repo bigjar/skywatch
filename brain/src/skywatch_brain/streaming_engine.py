@@ -225,20 +225,40 @@ class StreamingCUAEngine:
                 await self.send_control("plan.update", plan_update.model_dump())
                 return {"ok": False, "error": "interrupted"}
 
-            # Frame source: 0ms in-memory ScreenCaptureKit frame by default, or 1:1 Retina crop if `inspect` requested
+            # Frame source: match the display containing the active window (critical for multi-monitor!)
+            cap_rect = self.state.active_capture_rect or WireRect(
+                x=0.0,
+                y=0.0,
+                w=self.state.screen.width,
+                h=self.state.screen.height,
+            )
             frame_jpeg = self.state.latest_jpeg
             frame_meta = HDFrameMetadata(
                 request_id=f"live_t{turn}",
-                origin_x=0.0,
-                origin_y=0.0,
-                logical_w=self.state.screen.width,
-                logical_h=self.state.screen.height,
+                origin_x=cap_rect.x,
+                origin_y=cap_rect.y,
+                logical_w=cap_rect.w,
+                logical_h=cap_rect.h,
             )
-            if pending_inspect_roi is not None:
-                hd = await self.grounder._fetch_hd_frame(roi=pending_inspect_roi, timeout_s=2.0)
-                pending_inspect_roi = None
+
+            # If an explicit inspect ROI was requested OR the active window is on ANOTHER monitor,
+            # fetch a fresh 1:1 capture of that exact display/ROI immediately!
+            target_roi = pending_inspect_roi
+            pending_inspect_roi = None
+            if target_roi is None:
+                target_roi = self._other_display_rect_for_active_window(cap_rect)
+
+            if target_roi is not None:
+                hd = await self.grounder._fetch_hd_frame(roi=target_roi, timeout_s=2.0)
                 if hd is not None:
                     frame_meta, frame_jpeg = hd
+                    if target_roi.w >= 800 and target_roi.h >= 600:
+                        self.state.active_capture_rect = WireRect(
+                            x=frame_meta.origin_x,
+                            y=frame_meta.origin_y,
+                            w=frame_meta.logical_w,
+                            h=frame_meta.logical_h,
+                        )
 
             ax_table_text, ax_map = format_numbered_ax_table(self.state.latest_ax)
             sys_prompt = STREAMING_SYSTEM_PROMPT.format(mode=self.state.mode)
@@ -494,6 +514,23 @@ class StreamingCUAEngine:
                 yield chunk.text
 
     # MARK: - DSL Command Dispatch
+
+    def _other_display_rect_for_active_window(self, current_capture: WireRect) -> WireRect | None:
+        """If the frontmost window sits on a different display than `current_capture`, returns that display's global rect."""
+        ax = self.state.latest_ax
+        if not ax or not ax.window_frame:
+            return None
+        cx, cy = ax.window_frame.center
+        inside_current = (
+            current_capture.x <= cx <= current_capture.x + current_capture.w
+            and current_capture.y <= cy <= current_capture.y + current_capture.h
+        )
+        if inside_current:
+            return None
+        for d in self.state.displays:
+            if d.x <= cx <= d.x + d.width and d.y <= cy <= d.y + d.height:
+                return WireRect(x=d.x, y=d.y, w=d.width, h=d.height)
+        return ax.window_frame
 
     def _grid_point_to_logical(self, gx: float, gy: float, meta: HDFrameMetadata) -> tuple[float, float]:
         x = meta.origin_x + (max(0.0, min(1000.0, gx)) / 1000.0) * meta.logical_w

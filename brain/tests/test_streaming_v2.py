@@ -169,3 +169,60 @@ async def test_ptt_wav_syncs_swift_epoch_id_without_stale_epoch(monkeypatch: pyt
             assert action_env["epoch_id"] == 3
             assert action_env["payload"]["kind"] == "open_app"
             assert action_env["payload"]["app_name"] == "移动办公"
+
+
+@pytest.mark.asyncio
+async def test_multimonitor_active_window_switches_capture_and_maps_secondary_coords() -> None:
+    """When target app (e.g. 移动办公) opens on Screen 1 (x=1920..3840), engine fetches Screen 1
+    and maps normalized click (500, 500) -> global (2880, 540) on Screen 1.
+    """
+    from skywatch_brain.protocol import DisplayDescriptor, HDFrameMetadata
+
+    settings = Settings(openai_api_key="sk-fake", gemini_api_key="")
+    state = SessionState(
+        mode="act",
+        provider="openai",
+        displays=[
+            DisplayDescriptor(id=1, x=0, y=0, width=1920, height=1080, scale=2.0, is_primary=True),
+            DisplayDescriptor(id=2, x=1920, y=0, width=1920, height=1080, scale=1.0, is_primary=False),
+        ],
+        active_capture_rect=WireRect(x=0, y=0, w=1920, h=1080),
+        latest_ax=AXWindowSnapshot(
+            app_name="移动办公",
+            bundle_id="com.moa",
+            window_title="消息",
+            window_frame=WireRect(x=2089, y=205, w=1024, h=768),
+            elements=[],
+        ),
+    )
+
+    requested_rois: list[WireRect | None] = []
+    executed: list[dict[str, Any]] = []
+
+    async def fake_send(msg_type: str, payload: dict[str, Any]) -> None:
+        if msg_type == "action.execute":
+            executed.append(payload)
+            state.resolve_action(payload["action_id"], {"ok": True, "ui_changed": True})
+
+    async def fake_hd(req_id: str, roi: WireRect | None) -> None:
+        requested_rois.append(roi)
+        assert roi is not None
+        meta = HDFrameMetadata(request_id=req_id, origin_x=roi.x, origin_y=roi.y, logical_w=roi.w, logical_h=roi.h)
+        state.resolve_hd_frame(meta, b"fakejpeg")
+
+    grounder = PrecisionGrounder(state=state, request_hd_fn=fake_hd)
+    engine = StreamingCUAEngine(settings=settings, state=state, grounder=grounder, send_control=fake_send)
+
+    async def fake_stream(sys_p: str, user_p: str, jpeg: bytes | None) -> AsyncIterator[str]:
+        yield "click 500 500\n"
+        yield 'done "clicked on screen 1"\n'
+
+    engine._stream_model_text = fake_stream  # type: ignore[method-assign]
+
+    res = await engine.run_request("点一下移动办公中间", epoch_id=1)
+    assert res["ok"] is True
+    assert len(requested_rois) == 1
+    assert requested_rois[0] == WireRect(x=1920, y=0, w=1920, h=1080)
+    assert len(executed) == 1
+    assert executed[0]["x"] == pytest.approx(2880.0)
+    assert executed[0]["y"] == pytest.approx(540.0)

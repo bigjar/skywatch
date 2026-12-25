@@ -70,6 +70,7 @@ class BrainSession:
             generate_plan_fn=self._generate_plan,
             run_tool_fn=self.tools.execute,
             send_control=self.send_control,
+            grounder=self.grounder,
         )
 
     async def run(self) -> None:

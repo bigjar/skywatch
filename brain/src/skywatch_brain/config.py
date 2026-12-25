@@ -39,8 +39,8 @@ class Settings(BaseSettings):
     skywatch_gemini_live_model: str = "gemini-2.5-flash-native-audio-preview-09-2025"
     skywatch_gemini_vision_model: str = "gemini-2.5-flash"
 
-    skywatch_openai_realtime_model: str = "gpt-realtime"
-    skywatch_openai_vision_model: str = "gpt-4.1"
+    skywatch_openai_realtime_model: str = "gpt-realtime-2.1"
+    skywatch_openai_vision_model: str = "gpt-6.1-terra"
 
     skywatch_planner_enabled: bool = True
     skywatch_privacy_blocked_apps: str = ",".join(DEFAULT_PRIVACY_APPS)

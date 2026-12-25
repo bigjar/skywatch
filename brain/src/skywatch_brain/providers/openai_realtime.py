@@ -156,7 +156,6 @@ class OpenAIRealtimeProvider(LiveProvider):
             )
             resp = await self._client.chat.completions.create(
                 model=self.vision_model,
-                temperature=0.0,
                 response_format={"type": "json_object"},
                 messages=[
                     {
@@ -184,12 +183,11 @@ class OpenAIRealtimeProvider(LiveProvider):
             content.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"},
                 }
             )
         resp = await self._client.chat.completions.create(
             model=self.vision_model,
-            temperature=0.1,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": content}],
         )
@@ -267,9 +265,10 @@ class OpenAIRealtimeProvider(LiveProvider):
                                     "input": {
                                         "format": {"type": "audio/pcm", "rate": 24000},
                                         "noise_reduction": {"type": "far_field"},
-                                        "transcription": {"model": "gpt-4o-mini-transcribe"},
+                                        "transcription": {"model": "gpt-4o-transcribe"},
                                         "turn_detection": {
-                                            "type": "server_vad",
+                                            "type": "semantic_vad",
+                                            "eagerness": "medium",
                                             "create_response": True,
                                             "interrupt_response": True,
                                         },

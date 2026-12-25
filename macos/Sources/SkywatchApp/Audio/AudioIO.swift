@@ -14,10 +14,58 @@ final class AudioIO {
 
     private var inputConverter: AVAudioConverter?
     private let playbackQueue = DispatchQueue(label: "com.skywatch.audio.playback")
+    private let pttLock = NSLock()
+    private var isRecordingPTT = false
+    private var pttBuffer = Data()
 
     var onMicPCM16: ((Data) -> Void)?
     var onMicLevel: ((Double) -> Void)?
     var onAgentLevel: ((Double) -> Void)?
+
+    func startPushToTalk() {
+        pttLock.lock()
+        pttBuffer.removeAll(keepingCapacity: true)
+        isRecordingPTT = true
+        pttLock.unlock()
+        startMic()
+    }
+
+    func stopPushToTalkAndBuildWAV() -> Data? {
+        pttLock.lock()
+        isRecordingPTT = false
+        let pcm = pttBuffer
+        pttBuffer.removeAll(keepingCapacity: false)
+        pttLock.unlock()
+        stopMic()
+        // Require at least ~150ms of 16kHz Int16 mono PCM (4800 bytes)
+        guard pcm.count >= 4800 else { return nil }
+        return Self.wrapPCM16AsWAV(pcm, sampleRate: 16_000, channels: 1)
+    }
+
+    private static func wrapPCM16AsWAV(_ pcm: Data, sampleRate: UInt32, channels: UInt16) -> Data {
+        let bitsPerSample: UInt16 = 16
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+        let dataSize = UInt32(pcm.count)
+        let chunkSize = 36 + dataSize
+
+        var wav = Data(capacity: 44 + pcm.count)
+        wav.append(contentsOf: "RIFF".utf8)
+        wav.append(withUnsafeBytes(of: chunkSize.littleEndian) { Data($0) })
+        wav.append(contentsOf: "WAVE".utf8)
+        wav.append(contentsOf: "fmt ".utf8)
+        wav.append(withUnsafeBytes(of: UInt32(16).littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: UInt16(1).littleEndian) { Data($0) }) // PCM
+        wav.append(withUnsafeBytes(of: channels.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: sampleRate.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: byteRate.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: blockAlign.littleEndian) { Data($0) })
+        wav.append(withUnsafeBytes(of: bitsPerSample.littleEndian) { Data($0) })
+        wav.append(contentsOf: "data".utf8)
+        wav.append(withUnsafeBytes(of: dataSize.littleEndian) { Data($0) })
+        wav.append(pcm)
+        return wav
+    }
 
     init() {
         // Keep playback on a dedicated AVAudioEngine so toggling VoiceProcessing or
@@ -173,7 +221,7 @@ final class AudioIO {
             onMicLevel?(min(1.0, rms * 5.5))
 
             let data = pcm.withUnsafeBytes { Data($0) }
-            onMicPCM16?(data)
+            deliverMicPCM16(data)
             return
         }
 
@@ -211,6 +259,18 @@ final class AudioIO {
         onMicLevel?(min(1.0, rms * 5.5))
 
         let data = Data(bytes: samples, count: count * MemoryLayout<Int16>.size)
-        onMicPCM16?(data)
+        deliverMicPCM16(data)
+    }
+
+    private func deliverMicPCM16(_ data: Data) {
+        pttLock.lock()
+        let ptt = isRecordingPTT
+        if ptt {
+            pttBuffer.append(data)
+        }
+        pttLock.unlock()
+        if !ptt {
+            onMicPCM16?(data)
+        }
     }
 }

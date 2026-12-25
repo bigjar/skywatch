@@ -4,14 +4,44 @@ import ApplicationServices
 
 enum AXTreeInspector {
     private static let usefulRoles: Set<String> = [
-        "AXButton", "AXTextField", "AXTextArea", "AXLink", "AXMenuItem",
+        "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXLink", "AXMenuItem",
         "AXMenuButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
         "AXComboBox", "AXTab", "AXTabGroup", "AXSlider", "AXStaticText",
         "AXCell", "AXRow", "AXOutlineRow", "AXToolbar", "AXImage",
         "AXIncrementor", "AXSegmentedControl", "AXDisclosureTriangle"
     ]
 
-    static func captureActiveWindowSnapshot(maxElements: Int = 180, maxDepth: Int = 10) -> AXWindowSnapshot? {
+    private static let registryLock = NSLock()
+    private static var liveElementRegistry: [Int: AXUIElement] = [:]
+
+    /// Directly invokes AXPress on numbered element #N from the latest snapshot.
+    static func pressRegisteredElement(index: Int) -> (ok: Bool, frame: CGRect?) {
+        guard let elem = registeredElement(index: index) else { return (false, nil) }
+        let frame = copyFrame(elem)
+        let ok = AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success
+        return (ok, frame)
+    }
+
+    /// Directly focuses numbered element #N from the latest snapshot.
+    static func focusRegisteredElement(index: Int) -> (ok: Bool, frame: CGRect?) {
+        guard let elem = registeredElement(index: index) else { return (false, nil) }
+        let frame = copyFrame(elem)
+        let ok = AXUIElementSetAttributeValue(elem, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        return (ok, frame)
+    }
+
+    static func registeredElementFrame(index: Int) -> CGRect? {
+        guard let elem = registeredElement(index: index) else { return nil }
+        return copyFrame(elem)
+    }
+
+    private static func registeredElement(index: Int) -> AXUIElement? {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return liveElementRegistry[index]
+    }
+
+    static func captureActiveWindowSnapshot(maxElements: Int = 140, maxDepth: Int = 11) -> AXWindowSnapshot? {
         guard AXIsProcessTrusted() else { return nil }
         let myPid = ProcessInfo.processInfo.processIdentifier
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != myPid else {
@@ -19,13 +49,16 @@ enum AXTreeInspector {
         }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        var focusedWindowRef: CFTypeRef?
         var targetWindow: AXUIElement?
 
-        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
-           let ref = focusedWindowRef {
-            targetWindow = (ref as! AXUIElement)
-        } else {
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, attr as CFString, &ref) == .success, let ref {
+                targetWindow = (ref as! AXUIElement)
+                break
+            }
+        }
+        if targetWindow == nil {
             var windowsRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
                let windows = windowsRef as? [AXUIElement],
@@ -39,34 +72,45 @@ enum AXTreeInspector {
         let windowFrame = copyFrame(window).map { WireRect($0) }
 
         var results: [AXElementNode] = []
-        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var newRegistry: [Int: AXUIElement] = [:]
+        var queue: [(AXUIElement, Int, String?)] = [(window, 0, nil)]
         var visitedCount = 0
-        let maxVisited = 1200
+        let maxVisited = 1500
 
         while !queue.isEmpty && results.count < maxElements && visitedCount < maxVisited {
-            let (elem, depth) = queue.removeFirst()
+            let (elem, depth, ancestorLabel) = queue.removeFirst()
             visitedCount += 1
 
             let role = copyString(elem, kAXRoleAttribute) ?? "AXUnknown"
             let subrole = copyString(elem, kAXSubroleAttribute)
             let title = copyString(elem, kAXTitleAttribute)
             let desc = copyString(elem, kAXDescriptionAttribute)
+            let placeholder = copyString(elem, kAXPlaceholderValueAttribute)
+            let help = copyString(elem, kAXHelpAttribute)
             let enabled = copyBool(elem, kAXEnabledAttribute) ?? true
 
             let isSecure = subrole == "AXSecureTextField"
             let rawValue: String? = isSecure ? "[REDACTED_PASSWORD]" : copyShortValue(elem)
 
+            let bestDesc = desc ?? placeholder ?? help
+            let nextAncestor = title ?? bestDesc ?? ancestorLabel
+
             if depth > 0, let frame = copyFrame(elem), frame.width >= 4, frame.height >= 4 {
-                let hasText = !(title?.isEmpty ?? true) || !(desc?.isEmpty ?? true) || !(rawValue?.isEmpty ?? true)
-                if usefulRoles.contains(role) && (hasText || role == "AXTextField" || role == "AXTextArea" || role == "AXButton") {
+                let hasText = !(title?.isEmpty ?? true) || !(bestDesc?.isEmpty ?? true) || !(rawValue?.isEmpty ?? true)
+                let isInteractive = role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" || role == "AXButton" || role == "AXLink" || role == "AXTab"
+                if usefulRoles.contains(role) && (hasText || isInteractive) {
+                    let num = results.count + 1 // 1-based #N numbering!
+                    newRegistry[num] = elem
                     results.append(
                         AXElementNode(
-                            id: "ax_\(results.count)",
+                            id: "#\(num)",
+                            num: num,
                             role: role,
                             subrole: subrole,
-                            title: title?.prefix(120).description,
-                            description: desc?.prefix(120).description,
-                            value: rawValue?.prefix(120).description,
+                            title: title?.prefix(100).description,
+                            description: bestDesc?.prefix(100).description,
+                            value: rawValue?.prefix(100).description,
+                            ancestor: hasText ? nil : ancestorLabel?.prefix(60).description,
                             frame: WireRect(frame),
                             enabled: enabled
                         )
@@ -78,12 +122,16 @@ enum AXTreeInspector {
                 var childrenRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                    let children = childrenRef as? [AXUIElement] {
-                    for child in children.prefix(64) {
-                        queue.append((child, depth + 1))
+                    for child in children.prefix(72) {
+                        queue.append((child, depth + 1, nextAncestor))
                     }
                 }
             }
         }
+
+        registryLock.lock()
+        liveElementRegistry = newRegistry
+        registryLock.unlock()
 
         return AXWindowSnapshot(
             appName: app.localizedName ?? "Unknown",
@@ -122,7 +170,8 @@ enum AXTreeInspector {
             return nil
         }
         if let str = ref as? String {
-            return str.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
         return nil
     }

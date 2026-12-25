@@ -42,11 +42,13 @@ class DisplayDescriptor(BaseModel):
 
 class AXElementNode(BaseModel):
     id: str
+    num: int | None = None
     role: str
     subrole: str | None = None
     title: str | None = None
     description: str | None = None
     value: str | None = None
+    ancestor: str | None = None
     frame: WireRect
     enabled: bool = True
 
@@ -85,6 +87,9 @@ class ActionCommand(BaseModel):
         "click",
         "double_click",
         "right_click",
+        "el_press",
+        "el_focus",
+        "el_type",
         "move",
         "drag",
         "scroll",
@@ -97,6 +102,7 @@ class ActionCommand(BaseModel):
         "clipboard_write",
         "wait",
     ]
+    element_num: int | None = None
     x: float | None = None
     y: float | None = None
     to_x: float | None = None
@@ -158,6 +164,7 @@ class BinaryFrameType(IntEnum):
     MIC_PCM16 = 0x01
     SCREEN_JPEG = 0x02
     HD_SCREEN_JPEG = 0x03
+    PTT_WAV = 0x04
     AGENT_PCM16 = 0x11
 
 

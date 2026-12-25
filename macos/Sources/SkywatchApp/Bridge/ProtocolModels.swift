@@ -170,12 +170,14 @@ struct UIConfigPayload: Codable {
     var micEnabled: Bool
     var screenEnabled: Bool
     var plannerEnabled: Bool
+    var liveVoiceEnabled: Bool?
 
     enum CodingKeys: String, CodingKey {
         case provider, mode, pacing
         case micEnabled = "mic_enabled"
         case screenEnabled = "screen_enabled"
         case plannerEnabled = "planner_enabled"
+        case liveVoiceEnabled = "live_voice_enabled"
     }
 }
 
@@ -205,11 +207,13 @@ struct SettingsUpdatePayload: Codable {
 
 struct AXElementNode: Codable, Equatable {
     var id: String
+    var num: Int?
     var role: String
     var subrole: String?
     var title: String?
     var description: String?
     var value: String?
+    var ancestor: String?
     var frame: WireRect
     var enabled: Bool
 }
@@ -428,6 +432,7 @@ struct OverlayClearPayload: Codable {
 struct ActionCommandPayload: Codable {
     var actionId: String
     var kind: String
+    var elementNum: Int?
     var x: Double?
     var y: Double?
     var toX: Double?
@@ -446,6 +451,7 @@ struct ActionCommandPayload: Codable {
     enum CodingKeys: String, CodingKey {
         case kind, x, y, dx, dy, text, keys, url, script, ms
         case actionId = "action_id"
+        case elementNum = "element_num"
         case toX = "to_x"
         case toY = "to_y"
         case appName = "app_name"
@@ -504,6 +510,7 @@ enum BinaryFrameType: UInt8 {
     case micPCM16 = 0x01
     case screenJPEG = 0x02
     case hdScreenJPEG = 0x03
+    case pttWAV = 0x04
     case agentPCM16 = 0x11
 }
 

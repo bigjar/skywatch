@@ -39,9 +39,64 @@ final class InputExecutor {
             guard let appName = cmd.appName, !appName.isEmpty else {
                 return ExecutionOutcome(ok: false, error: "missing_app_name", output: nil, uiChanged: false, postAx: nil)
             }
-            let (ok, err) = await openApplication(named: appName)
-            let postAx = await capturePostActionAX(shouldVerify: ok && (cmd.verifyAfter ?? true), delayMs: 280)
+            let (ok, err) = await ApplicationResolver.openAndRaise(named: appName)
+            let postAx = await capturePostActionAX(shouldVerify: ok && (cmd.verifyAfter ?? true), delayMs: 320)
             return ExecutionOutcome(ok: ok, error: err, output: nil, uiChanged: ok, postAx: postAx)
+
+        case "el_press":
+            guard let num = cmd.elementNum else {
+                return ExecutionOutcome(ok: false, error: "missing_element_num", output: nil, uiChanged: false, postAx: nil)
+            }
+            let preAx = AXTreeInspector.captureActiveWindowSnapshot(maxElements: 120)
+            let (pressed, frame) = AXTreeInspector.pressRegisteredElement(index: num)
+            if pressed {
+                if let frame {
+                    onPointerPreview?(CGPoint(x: frame.midX, y: frame.midY), "press #\(num)", true)
+                }
+                let postAx = await capturePostActionAX(shouldVerify: cmd.verifyAfter ?? true, delayMs: 170)
+                return ExecutionOutcome(ok: true, error: nil, output: "ax_press:#\(num)", uiChanged: computeUIChanged(pre: preAx, post: postAx), postAx: postAx)
+            }
+            // Fallback to coordinate click at element center if AXPress is unsupported (e.g. Electron/Web)
+            if let frame {
+                let pt = CGPoint(x: frame.midX, y: frame.midY)
+                onPointerPreview?(pt, "click #\(num)", true)
+                _ = await smoothGlideCursor(to: pt, isStillValid: isStillValid)
+                postMouse(type: .leftMouseDown, at: pt, button: .left, clickCount: 1)
+                postMouse(type: .leftMouseUp, at: pt, button: .left, clickCount: 1)
+                let postAx = await capturePostActionAX(shouldVerify: cmd.verifyAfter ?? true, delayMs: 170)
+                return ExecutionOutcome(ok: true, error: nil, output: "click_fallback:#\(num)", uiChanged: computeUIChanged(pre: preAx, post: postAx), postAx: postAx)
+            }
+            return ExecutionOutcome(ok: false, error: "element_not_found:#\(num)", output: nil, uiChanged: false, postAx: nil)
+
+        case "el_focus":
+            guard let num = cmd.elementNum else {
+                return ExecutionOutcome(ok: false, error: "missing_element_num", output: nil, uiChanged: false, postAx: nil)
+            }
+            let (focused, frame) = AXTreeInspector.focusRegisteredElement(index: num)
+            if !focused, let frame {
+                let pt = CGPoint(x: frame.midX, y: frame.midY)
+                _ = await smoothGlideCursor(to: pt, isStillValid: isStillValid)
+                postMouse(type: .leftMouseDown, at: pt, button: .left, clickCount: 1)
+                postMouse(type: .leftMouseUp, at: pt, button: .left, clickCount: 1)
+            }
+            return ExecutionOutcome(ok: focused || frame != nil, error: (focused || frame != nil) ? nil : "element_not_found:#\(num)", output: nil, uiChanged: true, postAx: nil)
+
+        case "el_type":
+            guard let num = cmd.elementNum, let text = cmd.text else {
+                return ExecutionOutcome(ok: false, error: "missing_el_type_args", output: nil, uiChanged: false, postAx: nil)
+            }
+            let (focused, frame) = AXTreeInspector.focusRegisteredElement(index: num)
+            if !focused, let frame {
+                let pt = CGPoint(x: frame.midX, y: frame.midY)
+                onPointerPreview?(pt, "type #\(num)", true)
+                _ = await smoothGlideCursor(to: pt, isStillValid: isStillValid)
+                postMouse(type: .leftMouseDown, at: pt, button: .left, clickCount: 1)
+                postMouse(type: .leftMouseUp, at: pt, button: .left, clickCount: 1)
+                try? await Task.sleep(nanoseconds: 60_000_000)
+            }
+            let (typedOk, typedErr) = await pasteViaClipboardPreservingContents(text, isStillValid: isStillValid)
+            let postAx = await capturePostActionAX(shouldVerify: typedOk && (cmd.verifyAfter ?? true), delayMs: 160)
+            return ExecutionOutcome(ok: typedOk, error: typedErr, output: nil, uiChanged: typedOk, postAx: postAx)
 
         case "open_url":
             guard let rawUrl = cmd.url, let url = URL(string: rawUrl) else {

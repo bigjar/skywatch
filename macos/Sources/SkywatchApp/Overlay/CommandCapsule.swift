@@ -31,6 +31,8 @@ final class HUDViewModel: ObservableObject {
     @Published var mode: AgentMode = .act
     @Published var pacing: ActionPacing = .balanced
     @Published var micEnabled: Bool = false
+    @Published var isRecordingPTT: Bool = false
+    @Published var liveVoiceEnabled: Bool = false
     @Published var screenEnabled: Bool = true
     @Published var plannerEnabled: Bool = true
     @Published var forcePlanNext: Bool = false
@@ -49,6 +51,7 @@ final class HUDViewModel: ObservableObject {
     var onSubmitText: ((String, Bool) -> Void)?
     var onInterrupt: (() -> Void)?
     var onConfigChanged: (() -> Void)?
+    var onTogglePTT: (() -> Void)?
     var onRequestPermissions: ((PermissionKind) -> Void)?
     var onTestOverlay: (() -> Void)?
     var onClearOverlay: (() -> Void)?
@@ -153,19 +156,34 @@ struct CommandCapsuleView: View {
             .buttonStyle(.plain)
             .help("切换模式：引导（只画框讲解）/ 操控（自动操作电脑）")
 
-            // Mic toggle
+            // Mic button: Push-to-Talk (click to start/stop) by default, or Live full-duplex when liveVoiceEnabled
             Button(action: {
-                vm.micEnabled.toggle()
-                vm.onConfigChanged?()
+                if vm.liveVoiceEnabled {
+                    vm.micEnabled.toggle()
+                    vm.onConfigChanged?()
+                } else {
+                    vm.onTogglePTT?()
+                }
             }) {
-                Image(systemName: vm.micEnabled ? "mic.fill" : "mic")
+                let active = vm.liveVoiceEnabled ? vm.micEnabled : vm.isRecordingPTT
+                Image(systemName: active ? "mic.fill" : "mic")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(vm.micEnabled ? .black : SkyTheme.textSecondary)
+                    .foregroundColor(active ? .white : SkyTheme.textSecondary)
                     .frame(width: 30, height: 30)
-                    .background(Circle().fill(vm.micEnabled ? SkyTheme.sky : SkyTheme.surfaceElevated))
+                    .background(
+                        Circle().fill(
+                            active
+                                ? (vm.isRecordingPTT ? SkyTheme.rose : SkyTheme.sky)
+                                : SkyTheme.surfaceElevated
+                        )
+                    )
             }
             .buttonStyle(.plain)
-            .help(vm.micEnabled ? "关闭语音对话" : "开启实时语音对话")
+            .help(
+                vm.liveVoiceEnabled
+                    ? (vm.micEnabled ? "关闭全双工语音" : "开启全双工语音")
+                    : (vm.isRecordingPTT ? "点击结束录音并立刻执行" : "点击开始说话（说完再点一次即可执行）")
+            )
 
             // Send OR Stop button
             if vm.isBusy {
@@ -290,15 +308,22 @@ struct CommandCapsuleView: View {
                     .frame(width: 124)
                     .onChange(of: vm.provider) { _, _ in vm.onConfigChanged?() }
 
-                    Button(action: { vm.forcePlanNext.toggle() }) {
-                        Label("多步规划", systemImage: "list.bullet.indent")
+                    Button(action: {
+                        vm.liveVoiceEnabled.toggle()
+                        if !vm.liveVoiceEnabled {
+                            vm.micEnabled = false
+                        }
+                        vm.onConfigChanged?()
+                    }) {
+                        Label(vm.liveVoiceEnabled ? "全双工 Live" : "直连 Terra", systemImage: vm.liveVoiceEnabled ? "waveform" : "bolt.fill")
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(vm.forcePlanNext ? .black : SkyTheme.textSecondary)
+                            .foregroundColor(vm.liveVoiceEnabled ? .black : SkyTheme.sky)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Capsule().fill(vm.forcePlanNext ? SkyTheme.violet : SkyTheme.surfaceElevated))
+                            .background(Capsule().fill(vm.liveVoiceEnabled ? SkyTheme.violet : SkyTheme.surfaceElevated))
                     }
                     .buttonStyle(.plain)
+                    .help("切换：直连 Terra 流式模式（推荐，更快更准） / 全双工 Live 语音模式")
 
                     Button(action: {
                         vm.screenEnabled.toggle()
@@ -350,10 +375,11 @@ struct CommandCapsuleView: View {
 
     private var inputPlaceholder: String {
         if !vm.isConnected { return "正在连接本地引擎…" }
-        if !vm.hasAnyAPIKey { return "输入 'highlight 按钮名' 测试画框，或点上方「立即配置」…" }
+        if vm.isRecordingPTT { return "正在录音… 说完再点一下红色麦克风立刻执行" }
+        if !vm.hasAnyAPIKey { return "点上方「立即配置」填入 API Key，或点左侧球测试画框…" }
         return vm.mode == .guide
-            ? "问我屏幕上的任何问题，我画框指给你看…"
-            : "输入指令或直接开麦，让 Skywatch 帮你操作…"
+            ? "输入或点麦克风提问，我直接在屏幕上画框指给你看…"
+            : "输入指令或点麦克风说话，GPT-6.1 Terra 流式直驱执行…"
     }
 
     private func submit() {

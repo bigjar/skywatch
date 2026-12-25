@@ -162,6 +162,10 @@ final class AppController: ObservableObject {
             self?.applyConfigChange()
         }
 
+        hudVM.onTogglePTT = { [weak self] in
+            self?.togglePushToTalk()
+        }
+
         hudVM.onRequestPermissions = { [weak self] kind in
             switch kind {
             case .screenRecording:
@@ -304,6 +308,38 @@ final class AppController: ObservableObject {
         pushAXSnapshotIfNeeded(force: true)
     }
 
+    private func togglePushToTalk() {
+        if hudVM.isRecordingPTT {
+            hudVM.isRecordingPTT = false
+            hudVM.state = "thinking"
+            hudVM.statusMessage = "正在识别语音…"
+            soundCues.play(.tick)
+            if let wav = audioIO.stopPushToTalkAndBuildWAV() {
+                currentEpoch += 1
+                pushAXSnapshotIfNeeded(force: true)
+                let packet = BinaryFraming.encode(type: .pttWAV, epochId: currentEpoch, payload: wav)
+                brainClient.sendBinary(packet)
+            } else {
+                hudVM.state = "idle"
+                hudVM.statusMessage = "录音太短，请再试一次"
+            }
+        } else {
+            guard PermissionManager.hasMicrophone() else {
+                PermissionManager.requestMicrophone { [weak self] _ in
+                    self?.refreshPermissions()
+                }
+                return
+            }
+            currentEpoch += 1
+            audioIO.flushPlayback()
+            hudVM.isRecordingPTT = true
+            hudVM.state = "listening"
+            hudVM.statusMessage = "正在听你说话…"
+            soundCues.play(.tick)
+            audioIO.startPushToTalk()
+        }
+    }
+
     private func applyConfigChange() {
         soundCues.enabled = hudVM.soundCuesEnabled
         if hudVM.screenEnabled {
@@ -312,9 +348,9 @@ final class AppController: ObservableObject {
             Task { await screenStreamer.stop() }
         }
 
-        if hudVM.micEnabled {
+        if hudVM.liveVoiceEnabled && hudVM.micEnabled {
             audioIO.startMic()
-        } else {
+        } else if !hudVM.isRecordingPTT {
             audioIO.stopMic()
         }
 
@@ -324,7 +360,8 @@ final class AppController: ObservableObject {
             pacing: hudVM.pacing.rawValue,
             micEnabled: hudVM.micEnabled,
             screenEnabled: hudVM.screenEnabled,
-            plannerEnabled: hudVM.plannerEnabled
+            plannerEnabled: hudVM.plannerEnabled,
+            liveVoiceEnabled: hudVM.liveVoiceEnabled
         )
         brainClient.sendEnvelope(type: "ui.config", epochId: currentEpoch, payload: cfg)
     }

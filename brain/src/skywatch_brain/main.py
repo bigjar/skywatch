@@ -31,6 +31,8 @@ from .providers import (
     ProviderCallbacks,
 )
 from .state import SessionState
+from .streaming_engine import StreamingCUAEngine
+from .stt import transcribe_ptt_wav
 from .tools import ToolExecutor
 
 logging.basicConfig(
@@ -72,6 +74,14 @@ class BrainSession:
             send_control=self.send_control,
             grounder=self.grounder,
         )
+        self.engine = StreamingCUAEngine(
+            settings=self.settings,
+            state=self.state,
+            grounder=self.grounder,
+            send_control=self.send_control,
+            audit=self.audit,
+        )
+        self._live_voice_enabled: bool = False
 
     async def run(self) -> None:
         try:
@@ -141,33 +151,67 @@ class BrainSession:
             if self.state.active_plan_task is task:
                 self.state.active_plan_task = None
 
+    async def _run_streaming_request(self, text: str, epoch_id: int) -> None:
+        task = asyncio.create_task(self.engine.run_request(text, epoch_id))
+        self.state.active_plan_task = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self.state.active_plan_task is task:
+                self.state.active_plan_task = None
+
     async def _switch_provider(self, provider_name: str) -> None:
         if self._provider:
             await self._provider.stop()
             self._provider = None
 
         self.state.provider = provider_name
-        provider = self._build_provider(provider_name)
-        self._provider = provider
-
-        callbacks = ProviderCallbacks(
-            on_audio_pcm16=self.send_audio,
-            on_agent_text=lambda txt: self.send_control("hud.status", {"state": "acting", "agent_text": txt}),
-            on_user_transcript=lambda txt: self.send_control("hud.status", {"state": "listening", "transcript": txt}),
-            on_barge_in=self._handle_barge_in,
-            on_status=lambda st, msg: self.send_control(
-                "hud.status",
-                {"state": st, "message": msg, "metrics": self.state.metrics.to_dict()},
-            ),
-            on_tool_call=self._handle_tool_call,
+        active_model = (
+            self.settings.skywatch_openai_vision_model
+            if provider_name == "openai" and self.settings.openai_api_key
+            else (
+                self.settings.skywatch_gemini_vision_model
+                if self.settings.gemini_api_key
+                else "local-demo"
+            )
         )
-        await provider.start(callbacks)
+
+        # Only connect always-on Live WebSocket when user opts into Full-Duplex Live mode;
+        # default fast path uses StreamingCUAEngine (GPT-6.1 Terra SSE + Push-to-Talk STT).
+        if self._live_voice_enabled:
+            provider = self._build_provider(provider_name)
+            self._provider = provider
+            callbacks = ProviderCallbacks(
+                on_audio_pcm16=self.send_audio,
+                on_agent_text=lambda txt: self.send_control("hud.status", {"state": "acting", "agent_text": txt}),
+                on_user_transcript=lambda txt: self.send_control("hud.status", {"state": "listening", "transcript": txt}),
+                on_barge_in=self._handle_barge_in,
+                on_status=lambda st, msg: self.send_control(
+                    "hud.status",
+                    {"state": st, "message": msg, "metrics": self.state.metrics.to_dict()},
+                ),
+                on_tool_call=self._handle_tool_call,
+            )
+            await provider.start(callbacks)
+            active_model = provider.model
+        else:
+            await self.send_control(
+                "hud.status",
+                {
+                    "state": "idle",
+                    "message": f"就绪 ({active_model} 流式引擎)",
+                    "metrics": self.state.metrics.to_dict(),
+                },
+            )
+
         await self.send_control(
             "session.ready",
             {
-                "provider": provider.name,
+                "provider": provider_name,
                 "available_providers": self.settings.available_providers(),
-                "model": provider.model,
+                "model": active_model,
                 "has_gemini_key": bool(self.settings.gemini_api_key.strip()),
                 "has_openai_key": bool(self.settings.openai_api_key.strip()),
                 "planner_enabled": self.state.planner_enabled,
@@ -260,8 +304,11 @@ class BrainSession:
             self.state.screen_enabled = bool(payload.get("screen_enabled", self.state.screen_enabled))
             if "planner_enabled" in payload:
                 self.state.planner_enabled = bool(payload["planner_enabled"])
+            prev_live = self._live_voice_enabled
+            if "live_voice_enabled" in payload and payload["live_voice_enabled"] is not None:
+                self._live_voice_enabled = bool(payload["live_voice_enabled"])
             requested = str(payload.get("provider", self.state.provider))
-            if requested != self.state.provider:
+            if requested != self.state.provider or self._live_voice_enabled != prev_live:
                 await self._switch_provider(requested)
             return
 
@@ -277,10 +324,10 @@ class BrainSession:
             text = str(payload.get("text", "")).strip()
             if not text:
                 return
-            use_planner = bool(payload.get("use_planner", False))
             cur_epoch = self.state.bump_epoch(new_epoch=epoch_id, reason="new_user_text")
-            if use_planner and self.state.planner_enabled:
-                asyncio.create_task(self._run_planner(text, cur_epoch))
+            # Primary v2.0 fast path: Instant Commands (<5ms) -> GPT-6.1 Terra / Gemini streaming line DSL
+            if not self._live_voice_enabled:
+                asyncio.create_task(self._run_streaming_request(text, cur_epoch))
                 return
             if self._provider:
                 ax_summary = summarize_ax_tree(self.state.latest_ax, limit=45)
@@ -325,6 +372,20 @@ class BrainSession:
             self.state.metrics.frames_sent += 1
             if self._provider:
                 await self._provider.send_video_jpeg(payload)
+            return
+
+        if frame_type == BinaryFrameType.PTT_WAV:
+            cur_epoch = self.state.bump_epoch(reason="ptt_voice")
+            await self.send_control("hud.status", {"state": "thinking", "message": "正在识别语音…"})
+            transcript = await transcribe_ptt_wav(payload, self.settings, language="zh")
+            if not transcript:
+                await self.send_control("hud.status", {"state": "idle", "message": "未识别到清晰语音，请重试"})
+                return
+            await self.send_control(
+                "hud.status",
+                {"state": "thinking", "transcript": transcript, "message": f"识别：{transcript}"},
+            )
+            asyncio.create_task(self._run_streaming_request(transcript, cur_epoch))
             return
 
         if frame_type == BinaryFrameType.HD_SCREEN_JPEG:

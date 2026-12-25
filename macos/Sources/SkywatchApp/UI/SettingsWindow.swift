@@ -70,21 +70,33 @@ struct PreferencesView: View {
     private var modelsTab: some View {
         Form {
             Section("API Credentials (stored locally in brain/.env, 0600)") {
-                HStack {
+                HStack(spacing: 8) {
                     SecureField(
                         vm.settingsState?.hasGeminiKey == true
                             ? "Gemini Key (\(vm.settingsState?.geminiKeyHint ?? "configured"))"
                             : "Enter Gemini API Key (AIza...)",
                         text: $geminiKeyInput
                     )
+                    Button("粘贴") {
+                        if let str = NSPasteboard.general.string(forType: .string) {
+                            geminiKeyInput = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .controlSize(.small)
                 }
-                HStack {
+                HStack(spacing: 8) {
                     SecureField(
                         vm.settingsState?.hasOpenaiKey == true
                             ? "OpenAI Key (\(vm.settingsState?.openaiKeyHint ?? "configured"))"
                             : "Enter OpenAI API Key (sk-...)",
                         text: $openaiKeyInput
                     )
+                    Button("粘贴") {
+                        if let str = NSPasteboard.general.string(forType: .string) {
+                            openaiKeyInput = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .controlSize(.small)
                 }
             }
 
@@ -220,6 +232,7 @@ final class PreferencesWindowController {
         onOpenOnboarding: @escaping () -> Void
     ) {
         if let existing = window {
+            existing.level = .statusBar
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -231,7 +244,8 @@ final class PreferencesWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = "Skywatch Preferences"
+        win.title = "Skywatch 偏好设置"
+        win.level = .statusBar
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(

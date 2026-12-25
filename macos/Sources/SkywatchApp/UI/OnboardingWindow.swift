@@ -26,16 +26,15 @@ struct OnboardingView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Welcome to Skywatch")
+                    Text("欢迎使用 Skywatch")
                         .font(.system(size: 18, weight: .bold, design: .rounded))
-                    Text("Real-time macOS computer use & visual guidance")
+                    Text("macOS 原生实时看屏与语音操控助手")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
 
                 Spacer()
 
-                // Step indicator pills
                 HStack(spacing: 6) {
                     ForEach(0..<3, id: \.self) { idx in
                         Capsule()
@@ -48,7 +47,6 @@ struct OnboardingView: View {
 
             Divider()
 
-            // Body
             Group {
                 switch step {
                 case 0: permissionsStep
@@ -61,14 +59,13 @@ struct OnboardingView: View {
 
             Divider()
 
-            // Footer
             HStack {
                 if step > 0 {
-                    Button("Back") {
+                    Button("上一步") {
                         withAnimation(.easeInOut(duration: 0.2)) { step -= 1 }
                     }
                 } else {
-                    Button("Skip for now", action: onFinish)
+                    Button("稍后配置", action: onFinish)
                         .buttonStyle(.plain)
                         .foregroundColor(.secondary)
                 }
@@ -76,7 +73,7 @@ struct OnboardingView: View {
                 Spacer()
 
                 if step < 2 {
-                    Button(step == 1 ? "Save & Continue" : "Continue") {
+                    Button(step == 1 ? "保存并继续" : "下一步") {
                         if step == 1 {
                             saveKeysIfEntered()
                         }
@@ -85,14 +82,14 @@ struct OnboardingView: View {
                     .keyboardShortcut(.return, modifiers: [])
                     .buttonStyle(.borderedProminent)
                 } else {
-                    Button("Start Using Skywatch", action: onFinish)
+                    Button("开始使用 Skywatch", action: onFinish)
                         .keyboardShortcut(.return, modifiers: [])
                         .buttonStyle(.borderedProminent)
                 }
             }
             .padding(16)
         }
-        .frame(width: 560, height: 450)
+        .frame(width: 560, height: 455)
         .onAppear {
             chosenProvider = vm.provider
         }
@@ -100,31 +97,31 @@ struct OnboardingView: View {
 
     private var permissionsStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Step 1 · Grant macOS Permissions")
+            Text("第 1 步 · 授予 macOS 系统权限")
                 .font(.system(size: 15, weight: .semibold))
-            Text("Skywatch runs natively on your Mac. Password fields and privacy-blocked apps are automatically masked before frames leave your device.")
+            Text("应用已使用你的 Apple Development 证书签名，授予一次后后续更新无需反复重新授权。密码输入框和隐私应用会自动遮罩。")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
 
             VStack(spacing: 10) {
                 permCard(
                     icon: "rectangle.dashed.badge.record",
-                    title: "Screen Recording",
-                    desc: "Stream desktop frames via ScreenCaptureKit (excludes Skywatch overlays).",
+                    title: "屏幕录制",
+                    desc: "通过 ScreenCaptureKit 实时看屏（自动排除自身悬浮标注层）。",
                     granted: vm.hasScreenPermission,
                     action: { vm.onRequestPermissions?(.screenRecording) }
                 )
                 permCard(
                     icon: "accessibility",
-                    title: "Accessibility",
-                    desc: "Read UI controls (AXUIElement), execute clicks, and enable Esc / mouse takeover.",
+                    title: "辅助功能",
+                    desc: "读取界面控件坐标、执行点击输入，并支持 Esc / 动鼠标随时急停。",
                     granted: vm.hasAccessibilityPermission,
                     action: { vm.onRequestPermissions?(.accessibility) }
                 )
                 permCard(
                     icon: "mic.fill",
-                    title: "Microphone",
-                    desc: "Full-duplex voice steering with hardware acoustic echo cancellation.",
+                    title: "麦克风",
+                    desc: "开启带硬件回声消除的全双工实时语音操控。",
                     granted: vm.hasMicPermission,
                     action: { vm.onRequestPermissions?(.microphone) }
                 )
@@ -134,9 +131,9 @@ struct OnboardingView: View {
 
     private var modelsStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Step 2 · Connect Gemini & OpenAI")
+            Text("第 2 步 · 配置 Gemini / OpenAI API Key")
                 .font(.system(size: 15, weight: .semibold))
-            Text("Add at least one API key (saved locally to brain/.env with 0600 permissions). You can switch providers anytime from the HUD.")
+            Text("至少填写一个 API Key（支持 ⌘V 直接粘贴或点击右侧「粘贴」按钮），将仅保存在本地 brain/.env（0600 权限）。")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
 
@@ -145,13 +142,21 @@ struct OnboardingView: View {
                     Text("Gemini API Key").font(.system(size: 12, weight: .semibold))
                     Spacer()
                     if vm.settingsState?.hasGeminiKey == true {
-                        Text("Configured (\(vm.settingsState?.geminiKeyHint ?? ""))")
+                        Text("已配置 (\(vm.settingsState?.geminiKeyHint ?? ""))")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.green)
                     }
                 }
-                SecureField("AIza... (leave empty to keep existing)", text: $geminiKey)
-                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 8) {
+                    SecureField("AIza...（留空则保留现有配置）", text: $geminiKey)
+                        .textFieldStyle(.roundedBorder)
+                    Button("粘贴") {
+                        if let str = NSPasteboard.general.string(forType: .string) {
+                            geminiKey = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .controlSize(.small)
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -159,17 +164,25 @@ struct OnboardingView: View {
                     Text("OpenAI API Key").font(.system(size: 12, weight: .semibold))
                     Spacer()
                     if vm.settingsState?.hasOpenaiKey == true {
-                        Text("Configured (\(vm.settingsState?.openaiKeyHint ?? ""))")
+                        Text("已配置 (\(vm.settingsState?.openaiKeyHint ?? ""))")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.green)
                     }
                 }
-                SecureField("sk-... (leave empty to keep existing)", text: $openaiKey)
-                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 8) {
+                    SecureField("sk-...（留空则保留现有配置）", text: $openaiKey)
+                        .textFieldStyle(.roundedBorder)
+                    Button("粘贴") {
+                        if let str = NSPasteboard.general.string(forType: .string) {
+                            openaiKey = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .controlSize(.small)
+                }
             }
 
             HStack {
-                Text("Default Live Provider").font(.system(size: 12, weight: .semibold))
+                Text("默认实时通道").font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Picker("", selection: $chosenProvider) {
                     ForEach(AgentProvider.allCases) { p in
@@ -191,23 +204,23 @@ struct OnboardingView: View {
 
     private var readyStep: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Step 3 · You're Ready")
+            Text("第 3 步 · 准备就绪")
                 .font(.system(size: 15, weight: .semibold))
 
             VStack(alignment: .leading, spacing: 10) {
-                tipRow(icon: "command", title: "Option + Space", desc: "Summon or hide the floating Skywatch Command Capsule anytime.")
-                tipRow(icon: "sparkles", title: "Guide vs. Act Mode", desc: "Use Guide for visual arrows, highlights, and spotlights; switch to Act for live execution.")
-                tipRow(icon: "hand.raised.fill", title: "Instant Takeover Safety", desc: "Press Esc or move your physical mouse to immediately halt any active action.")
+                tipRow(icon: "command", title: "Option + Space", desc: "随时呼出或隐藏底部悬浮指令条。")
+                tipRow(icon: "sparkles", title: "引导模式 / 操控模式", desc: "引导模式只画框画箭头教学，操控模式直接帮你点击与多步执行。")
+                tipRow(icon: "hand.raised.fill", title: "毫秒级接管急停", desc: "执行中按 Esc 或轻晃物理鼠标即可立刻中断操作。")
             }
 
             HStack(spacing: 12) {
                 Button(action: { vm.onTestOverlay?() }) {
-                    Label("Preview Visual Overlay", systemImage: "sparkles.rectangle.stack")
+                    Label("预览屏幕画框效果", systemImage: "sparkles.rectangle.stack")
                 }
                 .buttonStyle(.bordered)
 
                 Button(action: { vm.onClearOverlay?() }) {
-                    Text("Clear Overlay")
+                    Text("清除标注")
                 }
                 .buttonStyle(.plain)
                 .foregroundColor(.secondary)
@@ -229,11 +242,11 @@ struct OnboardingView: View {
             }
             Spacer()
             if granted {
-                Label("Granted", systemImage: "checkmark.circle.fill")
+                Label("已授权", systemImage: "checkmark.circle.fill")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.green)
             } else {
-                Button("Grant", action: action)
+                Button("去授权", action: action)
                     .controlSize(.small)
             }
         }
@@ -259,7 +272,7 @@ struct OnboardingView: View {
         let o = openaiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         onSaveKeys(g.isEmpty ? nil : g, o.isEmpty ? nil : o, chosenProvider)
         if !g.isEmpty || !o.isEmpty {
-            savedBanner = "Saved securely to brain/.env and reconnecting Brain..."
+            savedBanner = "已加密保存到 brain/.env 并自动重连引擎。"
             geminiKey = ""
             openaiKey = ""
         }
@@ -275,19 +288,21 @@ final class OnboardingWindowController {
         onSaveKeys: @escaping (String?, String?, AgentProvider) -> Void
     ) {
         if let existing = window {
+            existing.level = .statusBar
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 450),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 455),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        win.title = "Skywatch Setup"
+        win.title = "Skywatch 初始化向导"
         win.titlebarAppearsTransparent = true
+        win.level = .statusBar
         win.isReleasedWhenClosed = false
         win.center()
 

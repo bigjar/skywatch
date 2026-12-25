@@ -127,6 +127,10 @@ class StreamingCUAEngine:
         self.grounder = grounder
         self.send_control = send_control
         self.audit = audit
+        self._http = httpx.AsyncClient(timeout=45.0)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
 
     async def run_request(self, text: str, epoch_id: int) -> dict[str, Any]:
         started = time.perf_counter()
@@ -331,11 +335,13 @@ class StreamingCUAEngine:
                     if not self.state.is_epoch_current(epoch_id) or turn_aborted:
                         break
                     for parsed in parser.feed(delta):
+                        logger.info("DSL [turn=%d]: %s", turn, parsed.raw_line.strip())
                         await cmd_queue.put(parsed)
                         if parsed.verb in SCREEN_CHANGING_VERBS:
                             break
                 for parsed in parser.flush():
                     if self.state.is_epoch_current(epoch_id) and not turn_aborted:
+                        logger.info("DSL [turn=%d]: %s", turn, parsed.raw_line.strip())
                         await cmd_queue.put(parsed)
             except Exception as exc:
                 stream_err = str(exc)
@@ -409,47 +415,59 @@ class StreamingCUAEngine:
             b64 = base64.b64encode(jpeg).decode("ascii")
             user_parts.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
 
+        model = self.settings.skywatch_openai_vision_model
         body: dict[str, Any] = {
-            "model": self.settings.skywatch_openai_vision_model,
+            "model": model,
             "instructions": sys_prompt,
             "input": [{"role": "user", "content": user_parts}],
             "stream": True,
             "store": False,
             "max_output_tokens": 500,
         }
+        if model.startswith(("gpt-6", "gpt-5")):
+            body["reasoning"] = {"effort": "none"}
 
-        async with (
-            httpx.AsyncClient(timeout=45.0) as client,
-            client.stream(
-                "POST",
-                "https://api.openai.com/v1/responses",
-                headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
-                json=body,
-            ) as resp,
-        ):
-            if not resp.is_success:
-                err_body = (await resp.aread()).decode("utf-8", errors="ignore")[:240]
-                raise RuntimeError(f"OpenAI Responses HTTP {resp.status_code}: {err_body}")
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                async with self._http.stream(
+                    "POST",
+                    "https://api.openai.com/v1/responses",
+                    headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
+                    json=body,
+                ) as resp:
+                    if not resp.is_success:
+                        err_body = (await resp.aread()).decode("utf-8", errors="ignore")[:240]
+                        raise RuntimeError(f"OpenAI Responses HTTP {resp.status_code}: {err_body}")
 
-            async for line in resp.aiter_lines():
-                if not line.startswith("data:"):
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            return
+                        try:
+                            event = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        ev_type = event.get("type")
+                        if ev_type == "response.output_text.delta":
+                            delta = event.get("delta")
+                            if delta:
+                                yield delta
+                        elif ev_type == "response.completed":
+                            return
+                        elif ev_type in {"error", "response.failed"}:
+                            raise RuntimeError(f"OpenAI Responses {ev_type}: {event.get('error')}")
+                return
+            except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                last_err = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.35)
                     continue
-                raw = line[5:].strip()
-                if raw == "[DONE]":
-                    return
-                try:
-                    event = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                ev_type = event.get("type")
-                if ev_type == "response.output_text.delta":
-                    delta = event.get("delta")
-                    if delta:
-                        yield delta
-                elif ev_type == "response.completed":
-                    return
-                elif ev_type in {"error", "response.failed"}:
-                    raise RuntimeError(f"OpenAI Responses {ev_type}: {event.get('error')}")
+                raise
+        if last_err:
+            raise last_err
 
     async def _stream_gemini(
         self,

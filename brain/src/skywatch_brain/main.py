@@ -356,7 +356,7 @@ class BrainSession:
         decoded = decode_binary_frame(data)
         if not decoded:
             return
-        frame_type, _flags, _epoch_id, payload = decoded
+        frame_type, _flags, epoch_id, payload = decoded
 
         if frame_type == BinaryFrameType.MIC_PCM16:
             # Never drop live user microphone audio based on epoch_id!
@@ -375,7 +375,7 @@ class BrainSession:
             return
 
         if frame_type == BinaryFrameType.PTT_WAV:
-            cur_epoch = self.state.bump_epoch(reason="ptt_voice")
+            cur_epoch = self.state.bump_epoch(new_epoch=epoch_id, reason="ptt_voice")
             await self.send_control("hud.status", {"state": "thinking", "message": "正在识别语音…"})
             transcript = await transcribe_ptt_wav(payload, self.settings, language="zh")
             if not transcript:

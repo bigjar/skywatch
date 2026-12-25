@@ -118,3 +118,54 @@ async def test_streaming_engine_executes_lines_and_blocks_send_for_confirm() -> 
     assert executed[0]["element_num"] == 1
     # Press #2 ("发送") MUST trigger Confirm card and be blocked when declined!
     assert len(confirms) == 1
+
+
+@pytest.mark.asyncio
+async def test_ptt_wav_syncs_swift_epoch_id_without_stale_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test: Swift bumps epoch_id twice across start/stop PTT (1 -> 3).
+    Brain MUST sync to epoch_id=3 before emitting action.execute so Swift never rejects with stale_epoch.
+    """
+    import asyncio
+    import json
+
+    import websockets
+
+    from skywatch_brain import main as main_mod
+    from skywatch_brain.protocol import BinaryFrameType, encode_binary_frame, encode_envelope
+
+    async def fake_stt(wav: bytes, settings: Settings, language: str = "zh") -> str:
+        return "打开移动办公"
+
+    monkeypatch.setattr(main_mod, "transcribe_ptt_wav", fake_stt)
+
+    cfg = Settings(openai_api_key="sk-fake", gemini_api_key="", skywatch_token="tok")
+
+    async def handler(ws: Any) -> None:
+        session = main_mod.BrainSession(ws, cfg)
+        await session.run()
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws?token=tok") as client:
+            await client.send(
+                encode_envelope(
+                    "session.hello",
+                    1,
+                    {"screen": {"width": 1728, "height": 1117, "scale": 2.0}, "provider": "openai", "mode": "act", "pacing": "balanced"},
+                )
+            )
+            # Simulate Swift bumping epoch_id to 3 on PTT start+stop
+            await client.send(encode_binary_frame(BinaryFrameType.PTT_WAV, epoch_id=3, payload=b"RIFFfakewav"))
+
+            action_env = None
+            for _ in range(10):
+                raw = await asyncio.wait_for(client.recv(), timeout=2.0)
+                env = json.loads(raw)
+                if env["type"] == "action.execute":
+                    action_env = env
+                    break
+
+            assert action_env is not None
+            assert action_env["epoch_id"] == 3
+            assert action_env["payload"]["kind"] == "open_app"
+            assert action_env["payload"]["app_name"] == "移动办公"

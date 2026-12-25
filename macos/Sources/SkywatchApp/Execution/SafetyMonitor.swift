@@ -8,9 +8,17 @@ final class SafetyMonitor {
     private var runLoopSource: CFRunLoopSource?
     private var lastPhysicalPoint: CGPoint?
     private var lastInterruptAt: Date = .distantPast
+    private var actingArmedAt: Date = .distantPast
 
     /// Set true while Skywatch is actively executing actions so physical mouse takeover triggers interrupt.
-    var isAgentActing: Bool = false
+    var isAgentActing: Bool = false {
+        didSet {
+            if isAgentActing && !oldValue {
+                actingArmedAt = Date()
+                lastPhysicalPoint = nil
+            }
+        }
+    }
     var onInterrupt: ((String) -> Void)?
 
     func start() {
@@ -98,10 +106,15 @@ final class SafetyMonitor {
         }
 
         if type == .mouseMoved {
+            // Grace window right after starting an action so residual hand drift after clicking HUD doesn't false-stop
+            if now.timeIntervalSince(actingArmedAt) < 0.35 {
+                lastPhysicalPoint = event.location
+                return
+            }
             let pt = event.location
             if let prev = lastPhysicalPoint {
                 let dist = hypot(pt.x - prev.x, pt.y - prev.y)
-                if dist > 20.0 {
+                if dist > 45.0 {
                     lastPhysicalPoint = pt
                     trigger("physical_mouse", now: now)
                 }

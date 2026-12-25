@@ -30,6 +30,130 @@ enum AXTreeInspector {
         return (ok, frame)
     }
 
+    /// Inserts or sets text on numbered element #N purely via AX (zero focus steal, zero clipboard touch).
+    static func setRegisteredElementValue(index: Int, text: String) -> (ok: Bool, frame: CGRect?) {
+        guard let elem = registeredElement(index: index) else { return (false, nil) }
+        let frame = copyFrame(elem)
+        _ = AXUIElementSetAttributeValue(elem, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let ok = setTextOnElement(elem, text: text)
+        return (ok, frame)
+    }
+
+    /// Inserts or sets text on the currently focused AX text element inside a target PID.
+    static func setFocusedTextValue(pid: pid_t, text: String) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let appEl = AXUIElementCreateApplication(pid)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let ref = focusedRef else {
+            return false
+        }
+        let elem = ref as! AXUIElement
+        return setTextOnElement(elem, text: text)
+    }
+
+    /// Performs AXPress or focuses a text field at global Quartz coordinates inside a target PID.
+    static func pressOrFocusAtPosition(pid: pid_t, point: CGPoint) -> (ok: Bool, via: String) {
+        guard AXIsProcessTrusted() else { return (false, "none") }
+        let appEl = AXUIElementCreateApplication(pid)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appEl, Float(point.x), Float(point.y), &hitRef) == .success,
+              var elem = hitRef else {
+            return (false, "none")
+        }
+
+        let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        let pressRoles: Set<String> = [
+            "AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXCheckBox",
+            "AXRadioButton", "AXPopUpButton", "AXTab", "AXDisclosureTriangle", "AXCell", "AXRow"
+        ]
+
+        for _ in 0..<4 {
+            let role = copyString(elem, kAXRoleAttribute) ?? ""
+            if textRoles.contains(role) {
+                if AXUIElementSetAttributeValue(elem, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+                    return (true, "ax-focus")
+                }
+            }
+            if pressRoles.contains(role),
+               AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success {
+                return (true, "ax-press")
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(elem, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parent = parentRef else {
+                break
+            }
+            elem = (parent as! AXUIElement)
+        }
+        return (false, "none")
+    }
+
+    /// Attempts native AXConfirm / AXCancel on the focused element of a background app.
+    static func confirmOrCancelFocused(pid: pid_t, key: String) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let action: String
+        switch key.lowercased() {
+        case "return", "enter": action = kAXConfirmAction
+        case "escape", "esc": action = kAXCancelAction
+        default: return false
+        }
+        let appEl = AXUIElementCreateApplication(pid)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let ref = focusedRef else {
+            return false
+        }
+        let elem = ref as! AXUIElement
+        var actionsRef: CFArray?
+        guard AXUIElementCopyActionNames(elem, &actionsRef) == .success,
+              let actions = actionsRef as? [String],
+              actions.contains(action) else {
+            return false
+        }
+        return AXUIElementPerformAction(elem, action as CFString) == .success
+    }
+
+    private static func setTextOnElement(_ elem: AXUIElement, text: String) -> Bool {
+        let subrole = copyString(elem, kAXSubroleAttribute) ?? ""
+        if subrole == "AXSecureTextField" {
+            return false
+        }
+        let before = copyRawValue(elem) ?? ""
+
+        // 1. Prefer kAXSelectedTextAttribute (inserts at caret without clobbering existing content)
+        var selSettable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute as CFString, &selSettable) == .success,
+           selSettable.boolValue,
+           AXUIElementSetAttributeValue(elem, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
+            if let after = copyRawValue(elem), after != before, after.contains(text) {
+                return true
+            }
+        }
+
+        // 2. Fallback to kAXValueAttribute (drop empty Chromium/Electron "\n" sentinel)
+        var valSettable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(elem, kAXValueAttribute as CFString, &valSettable) == .success,
+           valSettable.boolValue {
+            let nextValue = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") ? text : (before + text)
+            if AXUIElementSetAttributeValue(elem, kAXValueAttribute as CFString, nextValue as CFString) == .success {
+                if let after = copyRawValue(elem), after.contains(text) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func copyRawValue(_ elem: AXUIElement) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &ref) == .success,
+              let str = ref as? String else {
+            return nil
+        }
+        return str
+    }
+
     static func registeredElementFrame(index: Int) -> CGRect? {
         guard let elem = registeredElement(index: index) else { return nil }
         return copyFrame(elem)
@@ -42,11 +166,23 @@ enum AXTreeInspector {
     }
 
     static func captureActiveWindowSnapshot(maxElements: Int = 140, maxDepth: Int = 11) -> AXWindowSnapshot? {
+        captureWindowSnapshot(forPid: nil, maxElements: maxElements, maxDepth: maxDepth)
+    }
+
+    static func captureWindowSnapshot(forPid targetPid: pid_t?, maxElements: Int = 140, maxDepth: Int = 11) -> AXWindowSnapshot? {
         guard AXIsProcessTrusted() else { return nil }
         let myPid = ProcessInfo.processInfo.processIdentifier
-        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != myPid else {
-            return nil
+        let app: NSRunningApplication?
+        if let pid = targetPid, pid > 0, pid != myPid,
+           let targetApp = NSRunningApplication(processIdentifier: pid),
+           !targetApp.isTerminated {
+            app = targetApp
+        } else if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != myPid {
+            app = front
+        } else {
+            app = nil
         }
+        guard let app else { return nil }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         var targetWindow: AXUIElement?
@@ -136,6 +272,7 @@ enum AXTreeInspector {
         return AXWindowSnapshot(
             appName: app.localizedName ?? "Unknown",
             bundleId: app.bundleIdentifier ?? "",
+            pid: app.processIdentifier,
             windowTitle: windowTitle,
             windowFrame: windowFrame,
             elements: results

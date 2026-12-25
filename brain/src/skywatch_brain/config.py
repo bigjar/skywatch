@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     openai_api_key: str = ""
 
-    skywatch_default_provider: Literal["gemini", "openai"] = "gemini"
+    skywatch_default_provider: Literal["gemini", "openai", "ollama"] = "gemini"
 
     skywatch_gemini_live_model: str = "gemini-2.5-flash-native-audio-preview-09-2025"
     skywatch_gemini_vision_model: str = "gemini-2.5-flash"
@@ -42,7 +42,14 @@ class Settings(BaseSettings):
     skywatch_openai_realtime_model: str = "gpt-realtime-2.1"
     skywatch_openai_vision_model: str = "gpt-6.1-terra"
 
+    skywatch_ollama_base_url: str = "http://127.0.0.1:11434/v1"
+    skywatch_ollama_model: str = "qwen2.5vl:7b"
+
+    skywatch_stt_mode: Literal["auto", "openai", "gemini", "whisper_local"] = "auto"
+    skywatch_whisper_local_url: str = "http://127.0.0.1:8178/v1/audio/transcriptions"
+
     skywatch_planner_enabled: bool = True
+    skywatch_require_app_auth: bool = True
     skywatch_privacy_blocked_apps: str = ",".join(DEFAULT_PRIVACY_APPS)
 
     skywatch_host: str = "127.0.0.1"
@@ -55,6 +62,8 @@ class Settings(BaseSettings):
             providers.append("gemini")
         if self.openai_api_key:
             providers.append("openai")
+        if self.skywatch_ollama_base_url.strip():
+            providers.append("ollama")
         return providers
 
     def blocked_app_list(self) -> list[str]:
@@ -64,7 +73,11 @@ class Settings(BaseSettings):
             if item.strip()
         ]
 
-    def to_redacted_dict(self, audit_log_path: str) -> dict[str, Any]:
+    def to_redacted_dict(
+        self,
+        audit_log_path: str,
+        app_permissions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         return {
             "has_gemini_key": bool(self.gemini_api_key.strip()),
             "has_openai_key": bool(self.openai_api_key.strip()),
@@ -75,8 +88,14 @@ class Settings(BaseSettings):
             "gemini_vision_model": self.skywatch_gemini_vision_model,
             "openai_realtime_model": self.skywatch_openai_realtime_model,
             "openai_vision_model": self.skywatch_openai_vision_model,
+            "ollama_base_url": self.skywatch_ollama_base_url,
+            "ollama_model": self.skywatch_ollama_model,
+            "stt_mode": self.skywatch_stt_mode,
+            "whisper_local_url": self.skywatch_whisper_local_url,
             "planner_enabled": self.skywatch_planner_enabled,
+            "require_app_auth": self.skywatch_require_app_auth,
             "privacy_blocked_apps": self.blocked_app_list(),
+            "app_permissions": app_permissions or [],
             "audit_log_path": audit_log_path,
         }
 
@@ -99,17 +118,23 @@ class Settings(BaseSettings):
                 needs_reconnect = True
 
         if (
-            patch.get("default_provider") in {"gemini", "openai"}
+            patch.get("default_provider") in {"gemini", "openai", "ollama"}
             and patch["default_provider"] != self.skywatch_default_provider
         ):
             self.skywatch_default_provider = patch["default_provider"]
             needs_reconnect = True
+
+        if patch.get("stt_mode") in {"auto", "openai", "gemini", "whisper_local"}:
+            self.skywatch_stt_mode = patch["stt_mode"]
 
         for key, attr in [
             ("gemini_live_model", "skywatch_gemini_live_model"),
             ("gemini_vision_model", "skywatch_gemini_vision_model"),
             ("openai_realtime_model", "skywatch_openai_realtime_model"),
             ("openai_vision_model", "skywatch_openai_vision_model"),
+            ("ollama_base_url", "skywatch_ollama_base_url"),
+            ("ollama_model", "skywatch_ollama_model"),
+            ("whisper_local_url", "skywatch_whisper_local_url"),
         ]:
             if patch.get(key):
                 val = str(patch[key]).strip()
@@ -119,6 +144,9 @@ class Settings(BaseSettings):
 
         if "planner_enabled" in patch and patch["planner_enabled"] is not None:
             self.skywatch_planner_enabled = bool(patch["planner_enabled"])
+
+        if "require_app_auth" in patch and patch["require_app_auth"] is not None:
+            self.skywatch_require_app_auth = bool(patch["require_app_auth"])
 
         if "privacy_blocked_apps" in patch and isinstance(patch["privacy_blocked_apps"], list):
             cleaned = [str(x).strip() for x in patch["privacy_blocked_apps"] if str(x).strip()]
@@ -139,7 +167,12 @@ class Settings(BaseSettings):
             f"SKYWATCH_GEMINI_VISION_MODEL={self.skywatch_gemini_vision_model}",
             f"SKYWATCH_OPENAI_REALTIME_MODEL={self.skywatch_openai_realtime_model}",
             f"SKYWATCH_OPENAI_VISION_MODEL={self.skywatch_openai_vision_model}",
+            f"SKYWATCH_OLLAMA_BASE_URL={self.skywatch_ollama_base_url}",
+            f"SKYWATCH_OLLAMA_MODEL={self.skywatch_ollama_model}",
+            f"SKYWATCH_STT_MODE={self.skywatch_stt_mode}",
+            f"SKYWATCH_WHISPER_LOCAL_URL={self.skywatch_whisper_local_url}",
             f"SKYWATCH_PLANNER_ENABLED={'true' if self.skywatch_planner_enabled else 'false'}",
+            f"SKYWATCH_REQUIRE_APP_AUTH={'true' if self.skywatch_require_app_auth else 'false'}",
             f"SKYWATCH_PRIVACY_BLOCKED_APPS={self.skywatch_privacy_blocked_apps}",
             f"SKYWATCH_HOST={self.skywatch_host}",
             f"SKYWATCH_PORT={self.skywatch_port}",

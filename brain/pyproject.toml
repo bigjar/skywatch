@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 skywatch-brain = "skywatch_brain.main:cli"
+skywatch-mcp = "skywatch_brain.mcp_server:cli"
 
 [build-system]
 requires = ["hatchling"]

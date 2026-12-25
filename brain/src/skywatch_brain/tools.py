@@ -446,8 +446,8 @@ class ToolExecutor:
                 epoch_id=epoch_id,
             )
 
-        # Desktop mutation tools require ACT mode
-        if self.state.mode != "act":
+        # Desktop mutation tools require ACT or BACKGROUND mode
+        if self.state.mode not in {"act", "background"}:
             return {
                 "ok": False,
                 "error": "blocked_in_guide_mode",
@@ -753,6 +753,9 @@ class ToolExecutor:
                 "metrics": self.state.metrics.to_dict(),
             },
         )
+        cmd.execution_mode = "background" if self.state.mode == "background" else "act"
+        if cmd.target_pid is None:
+            cmd.target_pid = self.state.target_pid or (self.state.latest_ax.pid if self.state.latest_ax else None)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self.state.pending_actions[cmd.action_id] = fut

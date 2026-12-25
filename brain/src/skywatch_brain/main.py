@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from websockets.asyncio.server import ServerConnection, serve
 
+from .app_policy import AppPermissionStore
 from .audit import AuditLogger
 from .config import Settings
 from .grounding import PrecisionGrounder, summarize_ax_tree
@@ -31,9 +35,11 @@ from .providers import (
     ProviderCallbacks,
 )
 from .state import SessionState
-from .streaming_engine import StreamingCUAEngine
+from .streaming_engine import StreamingCUAEngine, format_numbered_ax_table
 from .stt import transcribe_ptt_wav
 from .tools import ToolExecutor
+
+RUNTIME_STATE_PATH = Path.home() / ".skywatch" / "runtime.json"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,10 +49,16 @@ logger = logging.getLogger("skywatch.brain")
 
 
 class BrainSession:
-    def __init__(self, ws: ServerConnection, settings: Settings) -> None:
+    def __init__(
+        self,
+        ws: ServerConnection,
+        settings: Settings,
+        app_policy: AppPermissionStore | None = None,
+    ) -> None:
         self.ws = ws
         self.settings = settings
         self.audit = AuditLogger()
+        self.app_policy = app_policy or AppPermissionStore()
         self.state = SessionState(
             provider=settings.skywatch_default_provider,
             planner_enabled=settings.skywatch_planner_enabled,
@@ -80,6 +92,8 @@ class BrainSession:
             grounder=self.grounder,
             send_control=self.send_control,
             audit=self.audit,
+            app_policy=self.app_policy,
+            on_policy_changed=self._send_settings_state,
         )
         self._live_voice_enabled: bool = False
 
@@ -168,15 +182,14 @@ class BrainSession:
             self._provider = None
 
         self.state.provider = provider_name
-        active_model = (
-            self.settings.skywatch_openai_vision_model
-            if provider_name == "openai" and self.settings.openai_api_key
-            else (
-                self.settings.skywatch_gemini_vision_model
-                if self.settings.gemini_api_key
-                else "local-demo"
-            )
-        )
+        if provider_name == "ollama":
+            active_model = self.settings.skywatch_ollama_model
+        elif provider_name == "openai" and self.settings.openai_api_key:
+            active_model = self.settings.skywatch_openai_vision_model
+        elif self.settings.gemini_api_key:
+            active_model = self.settings.skywatch_gemini_vision_model
+        else:
+            active_model = "local-demo"
 
         # Only connect always-on Live WebSocket when user opts into Full-Duplex Live mode;
         # default fast path uses StreamingCUAEngine (GPT-6.1 Terra SSE + Push-to-Talk STT).
@@ -257,8 +270,83 @@ class BrainSession:
     async def _send_settings_state(self) -> None:
         await self.send_control(
             "settings.state",
-            self.settings.to_redacted_dict(audit_log_path=str(self.audit.path)),
+            self.settings.to_redacted_dict(
+                audit_log_path=str(self.audit.path),
+                app_permissions=self.app_policy.list_entries(),
+            ),
         )
+
+    async def handle_control_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Handles authenticated local IPC requests from `skywatch-mcp`."""
+        if method == "observe":
+            ax_text, _ = format_numbered_ax_table(self.state.latest_ax)
+            return {
+                "ok": True,
+                "mode": self.state.mode,
+                "provider": self.state.provider,
+                "epoch_id": self.state.epoch_id,
+                "active_app": self.state.latest_ax.app_name if self.state.latest_ax else "",
+                "bundle_id": self.state.latest_ax.bundle_id if self.state.latest_ax else "",
+                "pid": self.state.latest_ax.pid if self.state.latest_ax else self.state.target_pid,
+                "window_title": self.state.latest_ax.window_title if self.state.latest_ax else "",
+                "ax_table": ax_text,
+                "metrics": self.state.metrics.to_dict(),
+                "app_permissions": self.app_policy.list_entries(),
+            }
+
+        if method == "set_mode":
+            mode = str(params.get("mode", "")).strip()
+            if mode not in {"guide", "background", "act"}:
+                return {"ok": False, "error": f"invalid_mode:{mode}"}
+            self.state.mode = mode
+            if mode != "background":
+                self.state.target_pid = None
+            await self.send_control("mode.sync", {"mode": mode})
+            await self.send_control("hud.status", {"state": "idle", "message": f"MCP 切换模式：{mode}"})
+            return {"ok": True, "mode": mode}
+
+        if method == "stop":
+            cur = self.state.bump_epoch(reason="mcp_stop")
+            await self.send_control("audio.flush", {})
+            await self.send_control("overlay.clear", {"ids": None})
+            await self.send_control("hud.status", {"state": "paused", "message": "已被 MCP 客户端停止"})
+            return {"ok": True, "epoch_id": cur}
+
+        if method == "run_task":
+            text = str(params.get("text", "")).strip()
+            if not text:
+                return {"ok": False, "error": "missing_text"}
+            prev_mode = self.state.mode
+            req_mode = params.get("mode")
+            if req_mode in {"guide", "background", "act"}:
+                self.state.mode = str(req_mode)
+                await self.send_control("mode.sync", {"mode": self.state.mode})
+            cur_epoch = self.state.bump_epoch(reason="mcp_run_task")
+            try:
+                return await self.engine.run_request(text, cur_epoch)
+            finally:
+                if req_mode in {"guide", "background", "act"} and prev_mode != self.state.mode:
+                    self.state.mode = prev_mode
+                    await self.send_control("mode.sync", {"mode": prev_mode})
+
+        if method in {"act", "overlay"}:
+            lines = str(params.get("lines", "")).strip()
+            if not lines:
+                return {"ok": False, "error": "missing_lines"}
+            prev_mode = self.state.mode
+            req_mode = params.get("mode")
+            if method == "act" and req_mode in {"guide", "background", "act"}:
+                self.state.mode = str(req_mode)
+                await self.send_control("mode.sync", {"mode": self.state.mode})
+            cur_epoch = self.state.bump_epoch(reason=f"mcp_{method}")
+            try:
+                return await self.engine.run_dsl_lines(lines, cur_epoch, overlay_only=(method == "overlay"))
+            finally:
+                if method == "act" and req_mode in {"guide", "background", "act"} and prev_mode != self.state.mode:
+                    self.state.mode = prev_mode
+                    await self.send_control("mode.sync", {"mode": prev_mode})
+
+        return {"ok": False, "error": f"unknown_method:{method}"}
 
     async def _handle_text(self, raw: str) -> None:
         try:
@@ -360,6 +448,24 @@ class BrainSession:
             self.state.resolve_confirm(confirm_id, approved)
             return
 
+        if msg_type == "app_auth.decision":
+            auth_id = str(payload.get("auth_id", ""))
+            decision = str(payload.get("decision", "deny"))
+            self.state.resolve_app_auth(auth_id, decision)
+            return
+
+        if msg_type == "app_auth.update":
+            bundle_id = str(payload.get("bundle_id", "")).strip()
+            app_name = str(payload.get("app_name", "")).strip()
+            decision = str(payload.get("decision", "")).strip()
+            if bundle_id:
+                if decision == "remove":
+                    self.app_policy.remove(bundle_id)
+                elif decision in {"always_allow", "guide_only"}:
+                    self.app_policy.record_decision(bundle_id, app_name or bundle_id, decision)  # type: ignore[arg-type]
+                await self._send_settings_state()
+            return
+
     async def _handle_binary(self, data: bytes) -> None:
         decoded = decode_binary_frame(data)
         if not decoded:
@@ -404,32 +510,104 @@ class BrainSession:
             return
 
 
-async def run_server(settings: Settings | None = None) -> None:
+def _write_runtime_info(host: str, port: int, token: str, path: Path = RUNTIME_STATE_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "host": host,
+        "port": port,
+        "token": token,
+        "pid": os.getpid(),
+        "updated_at": int(time.time()),
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+
+
+def _clear_runtime_info(path: Path = RUNTIME_STATE_PATH) -> None:
+    try:
+        if path.exists():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if raw.get("pid") == os.getpid():
+                path.unlink()
+    except OSError:
+        pass
+
+
+async def run_server(settings: Settings | None = None, runtime_path: Path = RUNTIME_STATE_PATH) -> None:
     cfg = settings or Settings()
+    shared_policy = AppPermissionStore()
+    active_sessions: list[BrainSession] = []
 
     async def handler(ws: ServerConnection) -> None:
+        parsed = urlparse(ws.request.path)
         if cfg.skywatch_token:
-            parsed = urlparse(ws.request.path)
             qs = parse_qs(parsed.query)
             token = (qs.get("token") or [""])[0]
             if token != cfg.skywatch_token:
-                logger.warning("Rejected unauthorized WS client.")
+                logger.warning("Rejected unauthorized WS client on %s.", parsed.path)
                 await ws.close(code=4401, reason="Unauthorized")
                 return
 
+        if parsed.path == "/control":
+            logger.info("Skywatch MCP/control client connected.")
+            async for raw in ws:
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    req = json.loads(raw)
+                except json.JSONDecodeError:
+                    await ws.send(json.dumps({"ok": False, "error": "invalid_json"}))
+                    continue
+                req_id = req.get("id")
+                method = str(req.get("method", ""))
+                params = req.get("params") or {}
+                if not active_sessions:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "id": req_id,
+                                "ok": False,
+                                "error": "no_active_macos_client: Skywatch.app is not connected",
+                            }
+                        )
+                    )
+                    continue
+                session = active_sessions[-1]
+                try:
+                    res = await session.handle_control_rpc(method, params)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                await ws.send(json.dumps({"id": req_id, **res}, ensure_ascii=False))
+            return
+
         logger.info("Skywatch macOS client connected.")
-        session = BrainSession(ws, cfg)
-        await session.run()
-        logger.info("Skywatch macOS client disconnected.")
+        session = BrainSession(ws, cfg, app_policy=shared_policy)
+        active_sessions.append(session)
+        try:
+            await session.run()
+        finally:
+            if session in active_sessions:
+                active_sessions.remove(session)
+            await session.engine.aclose()
+            logger.info("Skywatch macOS client disconnected.")
 
     async with serve(handler, cfg.skywatch_host, cfg.skywatch_port, max_size=16 * 1024 * 1024):
+        _write_runtime_info(cfg.skywatch_host, cfg.skywatch_port, cfg.skywatch_token, path=runtime_path)
         logger.info(
             "Skywatch Brain listening on ws://%s:%d/ws (providers=%s)",
             cfg.skywatch_host,
             cfg.skywatch_port,
             cfg.available_providers() or ["demo"],
         )
-        await asyncio.Future()
+        try:
+            await asyncio.Future()
+        finally:
+            _clear_runtime_info(path=runtime_path)
 
 
 def cli() -> None:

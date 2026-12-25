@@ -6,12 +6,14 @@ import CoreGraphics
 enum AgentProvider: String, Codable, CaseIterable, Identifiable {
     case gemini
     case openai
+    case ollama
 
     var id: String { rawValue }
     var displayName: String {
         switch self {
-        case .gemini: return "Gemini Live"
-        case .openai: return "OpenAI Realtime"
+        case .gemini: return "Gemini"
+        case .openai: return "OpenAI"
+        case .ollama: return "Ollama (本地)"
         }
     }
 
@@ -19,19 +21,30 @@ enum AgentProvider: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .gemini: return "Gemini"
         case .openai: return "OpenAI"
+        case .ollama: return "Ollama"
         }
     }
 }
 
 enum AgentMode: String, Codable, CaseIterable, Identifiable {
     case guide
+    case background
     case act
 
     var id: String { rawValue }
     var displayName: String {
         switch self {
-        case .guide: return "Guide"
-        case .act: return "Act"
+        case .guide: return "引导"
+        case .background: return "后台"
+        case .act: return "操控"
+        }
+    }
+
+    var nextMode: AgentMode {
+        switch self {
+        case .guide: return .background
+        case .background: return .act
+        case .act: return .guide
         }
     }
 }
@@ -189,7 +202,12 @@ struct SettingsUpdatePayload: Codable {
     var geminiVisionModel: String?
     var openaiRealtimeModel: String?
     var openaiVisionModel: String?
+    var ollamaBaseUrl: String?
+    var ollamaModel: String?
+    var sttMode: String?
+    var whisperLocalUrl: String?
     var plannerEnabled: Bool?
+    var requireAppAuth: Bool?
     var privacyBlockedApps: [String]?
 
     enum CodingKeys: String, CodingKey {
@@ -200,7 +218,12 @@ struct SettingsUpdatePayload: Codable {
         case geminiVisionModel = "gemini_vision_model"
         case openaiRealtimeModel = "openai_realtime_model"
         case openaiVisionModel = "openai_vision_model"
+        case ollamaBaseUrl = "ollama_base_url"
+        case ollamaModel = "ollama_model"
+        case sttMode = "stt_mode"
+        case whisperLocalUrl = "whisper_local_url"
         case plannerEnabled = "planner_enabled"
+        case requireAppAuth = "require_app_auth"
         case privacyBlockedApps = "privacy_blocked_apps"
     }
 }
@@ -221,6 +244,7 @@ struct AXElementNode: Codable, Equatable {
 struct AXWindowSnapshot: Codable, Equatable {
     var appName: String
     var bundleId: String
+    var pid: Int32?
     var windowTitle: String
     var windowFrame: WireRect?
     var elements: [AXElementNode]
@@ -228,6 +252,7 @@ struct AXWindowSnapshot: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case appName = "app_name"
         case bundleId = "bundle_id"
+        case pid
         case windowTitle = "window_title"
         case windowFrame = "window_frame"
         case elements
@@ -260,6 +285,48 @@ struct ConfirmDecisionPayload: Codable {
     }
 }
 
+struct AppAuthDecisionPayload: Codable {
+    var authId: String
+    var decision: String // allow_once | always_allow | guide_only | deny
+
+    enum CodingKeys: String, CodingKey {
+        case authId = "auth_id"
+        case decision
+    }
+}
+
+struct AppAuthUpdatePayload: Codable {
+    var bundleId: String
+    var appName: String?
+    var decision: String // always_allow | guide_only | remove
+
+    enum CodingKeys: String, CodingKey {
+        case bundleId = "bundle_id"
+        case appName = "app_name"
+        case decision
+    }
+}
+
+struct AppPermissionEntry: Codable, Identifiable, Equatable {
+    var bundleId: String
+    var appName: String
+    var decision: String
+    var updatedAt: Int?
+
+    var id: String { bundleId }
+
+    enum CodingKeys: String, CodingKey {
+        case bundleId = "bundle_id"
+        case appName = "app_name"
+        case decision
+        case updatedAt = "updated_at"
+    }
+}
+
+struct ModeSyncPayload: Codable {
+    var mode: String
+}
+
 // MARK: - Inbound Payloads (Brain -> Swift)
 
 struct SessionReadyPayload: Codable {
@@ -289,8 +356,14 @@ struct SettingsStatePayload: Codable {
     var geminiVisionModel: String
     var openaiRealtimeModel: String
     var openaiVisionModel: String
+    var ollamaBaseUrl: String?
+    var ollamaModel: String?
+    var sttMode: String?
+    var whisperLocalUrl: String?
     var plannerEnabled: Bool
+    var requireAppAuth: Bool?
     var privacyBlockedApps: [String]
+    var appPermissions: [AppPermissionEntry]?
     var auditLogPath: String
 
     enum CodingKeys: String, CodingKey {
@@ -303,8 +376,14 @@ struct SettingsStatePayload: Codable {
         case geminiVisionModel = "gemini_vision_model"
         case openaiRealtimeModel = "openai_realtime_model"
         case openaiVisionModel = "openai_vision_model"
+        case ollamaBaseUrl = "ollama_base_url"
+        case ollamaModel = "ollama_model"
+        case sttMode = "stt_mode"
+        case whisperLocalUrl = "whisper_local_url"
         case plannerEnabled = "planner_enabled"
+        case requireAppAuth = "require_app_auth"
         case privacyBlockedApps = "privacy_blocked_apps"
+        case appPermissions = "app_permissions"
         case auditLogPath = "audit_log_path"
     }
 }
@@ -447,6 +526,8 @@ struct ActionCommandPayload: Codable {
     var ms: Int?
     var previewMs: Int?
     var verifyAfter: Bool?
+    var executionMode: String?
+    var targetPid: Int32?
 
     enum CodingKeys: String, CodingKey {
         case kind, x, y, dx, dy, text, keys, url, script, ms
@@ -457,6 +538,8 @@ struct ActionCommandPayload: Codable {
         case appName = "app_name"
         case previewMs = "preview_ms"
         case verifyAfter = "verify_after"
+        case executionMode = "execution_mode"
+        case targetPid = "target_pid"
     }
 }
 
@@ -475,6 +558,24 @@ struct ConfirmRequestPayload: Codable, Identifiable, Equatable {
         case confirmId = "confirm_id"
         case targetRect = "target_rect"
         case actionSummary = "action_summary"
+    }
+}
+
+struct AppAuthRequestPayload: Codable, Identifiable, Equatable {
+    var authId: String
+    var bundleId: String
+    var appName: String
+    var actionSummary: String
+    var targetRect: WireRect?
+
+    var id: String { authId }
+
+    enum CodingKeys: String, CodingKey {
+        case authId = "auth_id"
+        case bundleId = "bundle_id"
+        case appName = "app_name"
+        case actionSummary = "action_summary"
+        case targetRect = "target_rect"
     }
 }
 

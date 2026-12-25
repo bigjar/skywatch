@@ -15,10 +15,12 @@ final class OverlayStore: ObservableObject {
     @Published var virtualCursorLabel: String? = nil
     @Published var ripples: [RippleEffect] = []
     @Published var pendingConfirm: ConfirmRequestPayload? = nil
+    @Published var pendingAppAuth: AppAuthRequestPayload? = nil
     @Published var edgeState: String = "idle" // idle | watching | guiding | acting | confirming
 
     private var expiryTasks: [String: Task<Void, Never>] = [:]
     var onConfirmDecision: ((String, Bool) -> Void)?
+    var onAppAuthDecision: ((String, String) -> Void)?
 
     func applyDraw(_ payload: OverlayDrawPayload) {
         if let edge = payload.edgeState {
@@ -95,6 +97,7 @@ final class OverlayStore: ObservableObject {
         expiryTasks.removeAll()
         if !keepConfirm {
             pendingConfirm = nil
+            pendingAppAuth = nil
         }
     }
 
@@ -110,6 +113,20 @@ final class OverlayStore: ObservableObject {
         pendingConfirm = nil
         edgeState = approved ? "acting" : "idle"
         onConfirmDecision?(req.confirmId, approved)
+    }
+
+    func showAppAuth(_ req: AppAuthRequestPayload) {
+        pendingAppAuth = req
+        withAnimation(.easeInOut(duration: 0.25)) {
+            edgeState = "confirming"
+        }
+    }
+
+    func resolveAppAuth(decision: String) {
+        guard let req = pendingAppAuth else { return }
+        pendingAppAuth = nil
+        edgeState = (decision == "allow_once" || decision == "always_allow") ? "acting" : "idle"
+        onAppAuthDecision?(req.authId, decision)
     }
 
     private func scheduleExpiry(id: String, ttlMs: Int) {

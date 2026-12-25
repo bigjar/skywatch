@@ -13,9 +13,9 @@ enum ApplicationResolver {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
     ]
 
-    static func openAndRaise(named rawQuery: String) async -> (Bool, String?) {
+    static func openAndRaise(named rawQuery: String) async -> (Bool, String?, pid_t?) {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return (false, "missing_app_name") }
+        guard !query.isEmpty else { return (false, "missing_app_name", nil) }
 
         let workspace = NSWorkspace.shared
 
@@ -23,17 +23,17 @@ enum ApplicationResolver {
         let running = workspace.runningApplications
         if let app = matchRunningApp(query, in: running) {
             let ok = await activateAndRaise(app: app)
-            if ok { return (true, nil) }
+            if ok { return (true, nil, app.processIdentifier) }
         }
 
         // 2. Check exact bundle ID via LaunchServices
         if let url = workspace.urlForApplication(withBundleIdentifier: query) {
-            return await launchAndRaise(url: url)
+            return await launchAndRaise(url: url, activate: true)
         }
 
         // 3. Scan installed .app bundles (identity match first, then localized InfoPlist.strings match)
         if let url = findInstalledAppURL(matching: query) {
-            return await launchAndRaise(url: url)
+            return await launchAndRaise(url: url, activate: true)
         }
 
         // 4. Fallback to `/usr/bin/open -a`
@@ -47,12 +47,59 @@ enum ApplicationResolver {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if let app = matchRunningApp(query, in: workspace.runningApplications) {
                     _ = await activateAndRaise(app: app)
+                    return (true, nil, app.processIdentifier)
                 }
-                return (true, nil)
+                return (true, nil, nil)
             }
-            return (false, "app_not_found:\(query)")
+            return (false, "app_not_found:\(query)", nil)
         } catch {
-            return (false, error.localizedDescription)
+            return (false, error.localizedDescription, nil)
+        }
+    }
+
+    /// Launches or attaches to an app in the background WITHOUT activating or stealing user focus.
+    static func openInBackground(named rawQuery: String) async -> (Bool, String?, pid_t?) {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return (false, "missing_app_name", nil) }
+
+        let workspace = NSWorkspace.shared
+        if let app = matchRunningApp(query, in: workspace.runningApplications) {
+            // Unminimize via AX if needed, without stealing frontmost activation
+            if AXIsProcessTrusted() {
+                let appEl = AXUIElementCreateApplication(app.processIdentifier)
+                var windowsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                   let windows = windowsRef as? [AXUIElement],
+                   let firstWin = windows.first {
+                    AXUIElementSetAttributeValue(firstWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+            }
+            return (true, nil, app.processIdentifier)
+        }
+
+        if let url = workspace.urlForApplication(withBundleIdentifier: query) {
+            return await launchAndRaise(url: url, activate: false)
+        }
+
+        if let url = findInstalledAppURL(matching: query) {
+            return await launchAndRaise(url: url, activate: false)
+        }
+
+        // Fallback to `/usr/bin/open -g -a` (-g opens in background without bringing to front)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-g", "-a", query]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                let pid = matchRunningApp(query, in: workspace.runningApplications)?.processIdentifier
+                return (true, nil, pid)
+            }
+            return (false, "app_not_found:\(query)", nil)
+        } catch {
+            return (false, error.localizedDescription, nil)
         }
     }
 
@@ -145,17 +192,19 @@ enum ApplicationResolver {
         return nil
     }
 
-    private static func launchAndRaise(url: URL) async -> (Bool, String?) {
+    private static func launchAndRaise(url: URL, activate: Bool) async -> (Bool, String?, pid_t?) {
         let cfg = NSWorkspace.OpenConfiguration()
-        cfg.activates = true
+        cfg.activates = activate
         cfg.hidesOthers = false
         do {
             let app = try await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
             try? await Task.sleep(nanoseconds: 220_000_000)
-            _ = await activateAndRaise(app: app)
-            return (true, nil)
+            if activate {
+                _ = await activateAndRaise(app: app)
+            }
+            return (true, nil, app.processIdentifier)
         } catch {
-            return (false, error.localizedDescription)
+            return (false, error.localizedDescription, nil)
         }
     }
 

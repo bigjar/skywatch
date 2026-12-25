@@ -23,6 +23,7 @@ import httpx
 from google import genai
 from google.genai import types
 
+from .app_policy import AppPermissionStore
 from .audit import AuditLogger
 from .config import Settings
 from .dsl import GUIDE_ALLOWED_VERBS, SCREEN_CHANGING_VERBS, IncrementalLineParser, ParsedCommand
@@ -31,6 +32,7 @@ from .instant import match_instant_command
 from .protocol import (
     ActionCommand,
     ActivityEvent,
+    AppAuthRequest,
     AXElementNode,
     AXWindowSnapshot,
     ConfirmRequest,
@@ -42,6 +44,7 @@ from .protocol import (
 )
 from .safety import evaluate_action_safety
 from .state import SessionState
+from .stt import is_loopback_url
 
 logger = logging.getLogger("skywatch.engine")
 
@@ -79,6 +82,10 @@ done "简短中文完成总结"       (stop when task is complete or waiting for
 Rules:
 - Current Mode: {mode}
   - If mode == "guide": ONLY use box, spotlight, circle, arrow, clear, inspect, say, done. NEVER click, type, press, or open.
+  - If mode == "background": Skywatch acts silently inside the target app via Accessibility + CGEventPostToPid WITHOUT moving the user's cursor or stealing focus!
+    * Do NOT use `press cmd+space` or `press cmd+tab`.
+    * Use `open "AppName"` once to attach to the target app in the background; the app stays behind the user's active window, so do NOT call `open` again on every turn.
+    * Strongly prefer `press #N`, `focus #N`, `type #N "text"`, then `click X Y` / `scroll` / `press KEY`.
   - If mode == "act": Emit 1 to 6 confident commands per turn, then STOP so you receive the fresh screenshot.
 - End your turn immediately after `open "..."` or any action that changes the screen significantly!
 - Prefer `press #N` / `type #N "..."` whenever the target appears in the Accessibility Element Table.
@@ -121,16 +128,78 @@ class StreamingCUAEngine:
         grounder: PrecisionGrounder,
         send_control: SendControlFn,
         audit: AuditLogger | None = None,
+        app_policy: AppPermissionStore | None = None,
+        on_policy_changed: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
         self.state = state
         self.grounder = grounder
         self.send_control = send_control
         self.audit = audit
+        self.app_policy = app_policy
+        self.on_policy_changed = on_policy_changed
         self._http = httpx.AsyncClient(timeout=45.0)
+        self._local_http = httpx.AsyncClient(timeout=90.0, trust_env=False, follow_redirects=False)
 
     async def aclose(self) -> None:
         await self._http.aclose()
+        await self._local_http.aclose()
+
+    async def run_dsl_lines(
+        self,
+        lines: str,
+        epoch_id: int,
+        overlay_only: bool = False,
+    ) -> dict[str, Any]:
+        """Executes raw DSL command lines (used by MCP server & instant shortcuts) through
+        the exact same per-app authorization, safety gate, and Background/Act executor.
+        """
+        if not self.state.is_epoch_current(epoch_id):
+            return {"ok": False, "error": "stale_epoch"}
+
+        parser = IncrementalLineParser()
+        cmds = parser.feed(lines + ("\n" if not lines.endswith("\n") else "")) + parser.flush()
+        if not cmds:
+            return {"ok": False, "error": "no_valid_commands"}
+
+        _, ax_map = format_numbered_ax_table(self.state.latest_ax)
+        cap_rect = self.state.active_capture_rect or WireRect(
+            x=0.0,
+            y=0.0,
+            w=self.state.screen.width,
+            h=self.state.screen.height,
+        )
+        meta = HDFrameMetadata(
+            request_id="dsl",
+            origin_x=cap_rect.x,
+            origin_y=cap_rect.y,
+            logical_w=cap_rect.w,
+            logical_h=cap_rect.h,
+        )
+
+        results: list[dict[str, Any]] = []
+        for cmd in cmds:
+            if not self.state.is_epoch_current(epoch_id):
+                return {"ok": False, "error": "interrupted", "results": results}
+            if overlay_only and cmd.verb not in GUIDE_ALLOWED_VERBS:
+                return {
+                    "ok": False,
+                    "error": f"overlay_only_disallowed:{cmd.verb}",
+                    "results": results,
+                }
+            if cmd.verb in {"say", "done"}:
+                msg = str(cmd.args.get("text") or "")
+                if msg:
+                    await self.send_control("hud.status", {"state": "idle", "agent_text": msg, "message": msg})
+                results.append({"cmd": cmd.raw_line.strip(), "ok": True})
+                continue
+            res = await self._execute_dsl_command(cmd, epoch_id, ax_map, meta)
+            results.append({"cmd": cmd.raw_line.strip(), **res})
+            if not res.get("ok"):
+                return {"ok": False, "error": res.get("error"), "results": results}
+            # Refresh ax_map if post_ax updated latest_ax
+            _, ax_map = format_numbered_ax_table(self.state.latest_ax)
+        return {"ok": True, "results": results}
 
     async def run_request(self, text: str, epoch_id: int) -> dict[str, Any]:
         started = time.perf_counter()
@@ -166,10 +235,11 @@ class StreamingCUAEngine:
             )
             return {"ok": True, "instant": True, "latency_ms": ms}
 
-        # 2. Check API key availability (support offline local demo commands when no key set)
+        # 2. Check model backend availability (Ollama local needs no cloud API key!)
         has_openai = bool(self.settings.openai_api_key.strip())
         has_gemini = bool(self.settings.gemini_api_key.strip())
-        if not has_openai and not has_gemini:
+        use_ollama = self.state.provider == "ollama" and bool(self.settings.skywatch_ollama_base_url.strip())
+        if not has_openai and not has_gemini and not use_ollama:
             low = text.strip().lower()
             if low.startswith(("highlight ", "spotlight ")):
                 is_spot = low.startswith("spotlight ")
@@ -340,7 +410,14 @@ class StreamingCUAEngine:
                         step_item.status = "failed"
                         step_item.detail = err
                         history.append(f"Turn {cur_turn}: [ERR] {cmd.raw_line.strip()} -> {err}")
-                        if err in {"user_declined_confirmation", "stale_epoch", "interrupted", "blocked_in_guide_mode"}:
+                        if err in {
+                            "user_declined_confirmation",
+                            "app_auth_denied",
+                            "app_guide_only",
+                            "stale_epoch",
+                            "interrupted",
+                            "blocked_in_guide_mode",
+                        } or err.startswith("app_guide_only:"):
                             turn_aborted = True
                             turn_done_summary = f"已停止：{err}"
 
@@ -413,6 +490,11 @@ class StreamingCUAEngine:
         user_prompt: str,
         jpeg: bytes | None,
     ) -> AsyncIterator[str]:
+        if self.state.provider == "ollama":
+            async for chunk in self._stream_ollama(sys_prompt, user_prompt, jpeg):
+                yield chunk
+            return
+
         use_openai = (self.state.provider == "openai" and bool(self.settings.openai_api_key.strip())) or (
             not self.settings.gemini_api_key.strip()
         )
@@ -422,6 +504,65 @@ class StreamingCUAEngine:
         else:
             async for chunk in self._stream_gemini(sys_prompt, user_prompt, jpeg):
                 yield chunk
+
+    async def _stream_ollama(
+        self,
+        sys_prompt: str,
+        user_prompt: str,
+        jpeg: bytes | None,
+    ) -> AsyncIterator[str]:
+        """Streams commands from a local OpenAI-compatible Ollama vision server."""
+        base = self.settings.skywatch_ollama_base_url.strip().rstrip("/")
+        url = f"{base}/chat/completions" if not base.endswith("/chat/completions") else base
+        model = self.settings.skywatch_ollama_model.strip() or "qwen2.5vl:7b"
+
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+        if jpeg:
+            b64 = base64.b64encode(jpeg).decode("ascii")
+            user_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                }
+            )
+
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "stream": True,
+            "temperature": 0.1,
+            "max_tokens": 500,
+        }
+
+        client = self._local_http if is_loopback_url(url) else self._http
+        try:
+            async with client.stream("POST", url, json=body) as resp:
+                if not resp.is_success:
+                    err_body = (await resp.aread()).decode("utf-8", errors="ignore")[:240]
+                    raise RuntimeError(f"Ollama HTTP {resp.status_code}: {err_body}")
+
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        return
+                    try:
+                        event = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = event.get("choices") or []
+                    if choices:
+                        delta = (choices[0].get("delta") or {}).get("content")
+                        if delta:
+                            yield delta
+        except httpx.ConnectError as exc:
+            raise RuntimeError(
+                f"无法连接本地 Ollama ({base})，请先启动 ollama serve 并确认已拉取模型 {model}"
+            ) from exc
 
     async def _stream_openai_responses(
         self,
@@ -661,8 +802,8 @@ class StreamingCUAEngine:
                 epoch_id,
             )
 
-        # Mutating verbs require ACT mode
-        if self.state.mode != "act" and verb not in GUIDE_ALLOWED_VERBS:
+        # Mutating verbs require ACT or BACKGROUND mode
+        if self.state.mode not in {"act", "background"} and verb not in GUIDE_ALLOWED_VERBS:
             return {"ok": False, "error": "blocked_in_guide_mode"}
 
         if verb == "open":
@@ -674,10 +815,32 @@ class StreamingCUAEngine:
                     ActionCommand(action_id=f"act_{uuid.uuid4().hex[:8]}", kind="open_url", url=target, verify_after=True),
                     epoch_id,
                 )
+            auth_err = await self._check_app_authorization(
+                bundle_id="",
+                app_name=target,
+                action_summary=f"打开并操控应用：{target}",
+                target_rect=None,
+                epoch_id=epoch_id,
+            )
+            if auth_err:
+                return {"ok": False, "error": auth_err}
             return await self._dispatch_os_action(
                 ActionCommand(action_id=f"act_{uuid.uuid4().hex[:8]}", kind="open_app", app_name=target, verify_after=True),
                 epoch_id,
             )
+
+        # Skyfall-style per-app first-time authorization check before mutating the active/target app
+        cur_bundle = self.state.latest_ax.bundle_id if self.state.latest_ax else ""
+        cur_app = self.state.latest_ax.app_name if self.state.latest_ax else ""
+        auth_err = await self._check_app_authorization(
+            bundle_id=cur_bundle,
+            app_name=cur_app,
+            action_summary=cmd.raw_line.strip()[:80],
+            target_rect=self.state.latest_ax.window_frame if self.state.latest_ax else None,
+            epoch_id=epoch_id,
+        )
+        if auth_err:
+            return {"ok": False, "error": auth_err}
 
         if verb in {"el_press", "el_focus", "el_type"}:
             num = int(args["num"])
@@ -876,9 +1039,85 @@ class StreamingCUAEngine:
             self.state.pending_confirms.pop(confirm_id, None)
             return False
 
+    async def _check_app_authorization(
+        self,
+        bundle_id: str,
+        app_name: str,
+        action_summary: str,
+        target_rect: WireRect | None,
+        epoch_id: int,
+    ) -> str | None:
+        """Checks Skyfall-style per-app authorization whitelist before mutating an app.
+        Returns None if allowed, or an error string if denied / guide_only.
+        """
+        if not self.settings.skywatch_require_app_auth or self.app_policy is None:
+            return None
+        if not bundle_id.strip() and not app_name.strip():
+            return None
+
+        status = self.app_policy.check(bundle_id, app_name)
+        if status == "allowed":
+            return None
+        if status == "guide_only":
+            return f"app_guide_only:{app_name or bundle_id}"
+
+        if not self.state.is_epoch_current(epoch_id):
+            return "stale_epoch"
+
+        auth_id = f"auth_{uuid.uuid4().hex[:8]}"
+        req = AppAuthRequest(
+            auth_id=auth_id,
+            bundle_id=bundle_id,
+            app_name=app_name or bundle_id,
+            action_summary=action_summary,
+            target_rect=target_rect,
+        )
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        self.state.pending_app_auths[auth_id] = fut
+        await self.send_control("app_auth.request", req.model_dump())
+        await self.send_control(
+            "activity.event",
+            ActivityEvent(
+                id=f"ev_{uuid.uuid4().hex[:6]}",
+                role="safety",
+                title=f"请求操控应用：{req.app_name}",
+                detail=action_summary,
+                badge="APP AUTH",
+            ).model_dump(),
+        )
+        try:
+            decision = await asyncio.wait_for(fut, timeout=120.0)
+        except (TimeoutError, asyncio.CancelledError):
+            self.state.pending_app_auths.pop(auth_id, None)
+            return "app_auth_denied"
+
+        if not self.state.is_epoch_current(epoch_id):
+            return "stale_epoch"
+
+        if decision in {"allow_once", "always_allow", "guide_only"}:
+            self.app_policy.record_decision(bundle_id, app_name, decision)  # type: ignore[arg-type]
+            if self.on_policy_changed:
+                await self.on_policy_changed()
+        if self.audit:
+            self.audit.record(
+                "app_auth",
+                {"bundle_id": bundle_id, "app_name": app_name, "decision": decision},
+            )
+
+        if decision in {"allow_once", "always_allow"}:
+            return None
+        if decision == "guide_only":
+            return f"app_guide_only:{app_name or bundle_id}"
+        return "app_auth_denied"
+
     async def _dispatch_os_action(self, cmd: ActionCommand, epoch_id: int) -> dict[str, Any]:
         if not self.state.is_epoch_current(epoch_id):
             return {"ok": False, "error": "stale_epoch"}
+
+        cmd.execution_mode = "background" if self.state.mode == "background" else "act"
+        if cmd.target_pid is None:
+            cmd.target_pid = self.state.target_pid or (self.state.latest_ax.pid if self.state.latest_ax else None)
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -896,6 +1135,8 @@ class StreamingCUAEngine:
             "error": raw_res.get("error"),
             "ui_changed": bool(raw_res.get("ui_changed", False)),
         }
+        if raw_res.get("output") is not None:
+            out["output"] = raw_res["output"]
         if out["ok"]:
             self.state.metrics.actions_ok += 1
 
@@ -904,11 +1145,16 @@ class StreamingCUAEngine:
             try:
                 post_ax = AXWindowSnapshot.model_validate(post_ax_raw)
                 self.state.latest_ax = post_ax
+                if post_ax.pid:
+                    self.state.target_pid = post_ax.pid
                 out["active_app"] = post_ax.app_name
                 out["window_title"] = post_ax.window_title
             except Exception as exc:
                 logger.debug("post_ax parse error: %s", exc)
 
         if self.audit:
-            self.audit.record("dsl_action", {"kind": cmd.kind, "ok": out["ok"], "error": out.get("error")})
+            self.audit.record(
+                "dsl_action",
+                {"kind": cmd.kind, "mode": cmd.execution_mode, "ok": out["ok"], "error": out.get("error")},
+            )
         return out

@@ -68,7 +68,7 @@ final class HUDViewModel: ObservableObject {
     }
 
     var hasAnyAPIKey: Bool {
-        (settingsState?.hasGeminiKey ?? false) || (settingsState?.hasOpenaiKey ?? false)
+        provider == .ollama || (settingsState?.hasGeminiKey ?? false) || (settingsState?.hasOpenaiKey ?? false)
     }
 
     var isBusy: Bool {
@@ -135,26 +135,26 @@ struct CommandCapsuleView: View {
                 .focused($isInputFocused)
                 .onSubmit(submit)
 
-            // Compact Mode Pill (引导 / 操控)
+            // Compact Mode Pill (引导 / 后台 / 操控)
             Button(action: {
-                vm.mode = (vm.mode == .act ? .guide : .act)
+                vm.mode = vm.mode.nextMode
                 vm.onConfigChanged?()
             }) {
                 HStack(spacing: 4) {
-                    Image(systemName: vm.mode == .guide ? "sparkles" : "cursorarrow.click.2")
+                    Image(systemName: modeIcon)
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text(vm.mode == .guide ? "引导" : "操控")
+                    Text(vm.mode.displayName)
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                .foregroundColor(vm.mode == .guide ? SkyTheme.emerald : SkyTheme.sky)
+                .foregroundColor(modeAccent)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(
-                    Capsule().fill((vm.mode == .guide ? SkyTheme.emerald : SkyTheme.sky).opacity(0.15))
+                    Capsule().fill(modeAccent.opacity(0.16))
                 )
             }
             .buttonStyle(.plain)
-            .help("切换模式：引导（只画框讲解）/ 操控（自动操作电脑）")
+            .help("点击切换模式：引导（只画框）/ 后台（CGEventPostToPid 不抢鼠标）/ 操控（真实鼠标键盘）")
 
             // Mic button: Push-to-Talk (click to start/stop) by default, or Live full-duplex when liveVoiceEnabled
             Button(action: {
@@ -305,7 +305,7 @@ struct CommandCapsuleView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 124)
+                    .frame(width: 186)
                     .onChange(of: vm.provider) { _, _ in vm.onConfigChanged?() }
 
                     Button(action: {
@@ -373,13 +373,34 @@ struct CommandCapsuleView: View {
         )
     }
 
+    private var modeIcon: String {
+        switch vm.mode {
+        case .guide: return "sparkles"
+        case .background: return "rectangle.stack.badge.play"
+        case .act: return "cursorarrow.click.2"
+        }
+    }
+
+    private var modeAccent: Color {
+        switch vm.mode {
+        case .guide: return SkyTheme.emerald
+        case .background: return SkyTheme.violet
+        case .act: return SkyTheme.sky
+        }
+    }
+
     private var inputPlaceholder: String {
         if !vm.isConnected { return "正在连接本地引擎…" }
         if vm.isRecordingPTT { return "正在录音… 说完再点一下红色麦克风立刻执行" }
-        if !vm.hasAnyAPIKey { return "点上方「立即配置」填入 API Key，或点左侧球测试画框…" }
-        return vm.mode == .guide
-            ? "输入或点麦克风提问，我直接在屏幕上画框指给你看…"
-            : "输入指令或点麦克风说话，GPT-6.1 Terra 流式直驱执行…"
+        if !vm.hasAnyAPIKey { return "点上方「立即配置」填入 API Key，或切换本地 Ollama…" }
+        switch vm.mode {
+        case .guide:
+            return "引导模式：输入或说话，我直接在屏幕上画框指给你看…"
+        case .background:
+            return "后台模式：不抢鼠标/不切焦点，静默操作目标应用…"
+        case .act:
+            return "操控模式：输入指令或点麦克风说话，流式直驱执行…"
+        }
     }
 
     private func submit() {

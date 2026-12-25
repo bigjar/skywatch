@@ -197,11 +197,11 @@ struct OnboardingView: View {
             }
 
             HStack {
-                Text("默认实时通道").font(.system(size: 12, weight: .semibold))
+                Text("默认推理通道").font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Picker("", selection: $chosenProvider) {
                     ForEach(AgentProvider.allCases) { p in
-                        Text(p.displayName).tag(p)
+                        Text(p.shortName).tag(p)
                     }
                 }
                 .labelsHidden()
@@ -224,7 +224,7 @@ struct OnboardingView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 tipRow(icon: "command", title: "Option + Space", desc: "随时呼出或隐藏底部悬浮指令条。")
-                tipRow(icon: "sparkles", title: "引导模式 / 操控模式", desc: "引导模式只画框画箭头教学，操控模式直接帮你点击与多步执行。")
+                tipRow(icon: "sparkles", title: "引导 / 后台 / 操控三模式", desc: "引导只画框教学；后台通过 AX + CGEventPostToPid 静默操作不抢鼠标；操控直接执行真实鼠键。")
                 tipRow(icon: "hand.raised.fill", title: "毫秒级接管急停", desc: "执行中按 Esc 或轻晃物理鼠标即可立刻中断操作。")
             }
 

@@ -25,6 +25,7 @@ final class AppController: ObservableObject {
 
     private var currentEpoch: Int = 1
     private var didCheckOnboarding = false
+    private var backgroundTargetPid: pid_t? = nil
     private let decoder = JSONDecoder()
 
     init() {
@@ -72,6 +73,9 @@ final class AppController: ObservableObject {
             vm: hudVM,
             onSaveSettings: { [weak self] patch in
                 self?.sendSettingsUpdate(patch)
+            },
+            onUpdateAppAuth: { [weak self] bundleId, appName, decision in
+                self?.sendAppAuthUpdate(bundleId: bundleId, appName: appName, decision: decision)
             },
             onOpenOnboarding: { [weak self] in
                 self?.openOnboarding()
@@ -212,7 +216,22 @@ final class AppController: ObservableObject {
             if !approved {
                 self.soundCues.play(.interrupt)
                 self.hudVM.state = "paused"
-                self.hudVM.statusMessage = "Action cancelled by user."
+                self.hudVM.statusMessage = "已取消当前操作"
+            }
+        }
+
+        overlayStore.onAppAuthDecision = { [weak self] authId, decision in
+            guard let self else { return }
+            self.overlayController.setInteractive(false)
+            self.brainClient.sendEnvelope(
+                type: "app_auth.decision",
+                epochId: self.currentEpoch,
+                payload: AppAuthDecisionPayload(authId: authId, decision: decision)
+            )
+            if decision == "deny" || decision == "guide_only" {
+                self.soundCues.play(.interrupt)
+                self.hudVM.state = "paused"
+                self.hudVM.statusMessage = decision == "guide_only" ? "已设为仅引导模式" : "已拒绝本次应用操控"
             }
         }
 
@@ -349,6 +368,11 @@ final class AppController: ObservableObject {
 
     private func applyConfigChange() {
         soundCues.enabled = hudVM.soundCuesEnabled
+        safetyMonitor.isBackgroundMode = (hudVM.mode == .background)
+        if hudVM.mode != .background {
+            backgroundTargetPid = nil
+            inputExecutor.resetBackgroundTarget()
+        }
         if hudVM.screenEnabled {
             Task { await screenStreamer.start() }
         } else {
@@ -380,16 +404,26 @@ final class AppController: ObservableObject {
         brainClient.sendEnvelope(type: "settings.update", epochId: currentEpoch, payload: patch)
     }
 
+    private func sendAppAuthUpdate(bundleId: String, appName: String?, decision: String) {
+        brainClient.sendEnvelope(
+            type: "app_auth.update",
+            epochId: currentEpoch,
+            payload: AppAuthUpdatePayload(bundleId: bundleId, appName: appName, decision: decision)
+        )
+    }
+
     private func triggerInterrupt(reason: String) {
         currentEpoch += 1
         safetyMonitor.isAgentActing = false
+        backgroundTargetPid = nil
+        inputExecutor.resetBackgroundTarget()
         soundCues.play(.interrupt)
         audioIO.flushPlayback()
         overlayStore.clearAll(keepConfirm: false)
         overlayStore.edgeState = "idle"
         overlayController.setInteractive(false)
         hudVM.state = "paused"
-        hudVM.statusMessage = "Interrupted (\(reason))"
+        hudVM.statusMessage = "已停止 (\(reason))"
         if var plan = hudVM.activePlan, plan.status == "running" {
             plan.status = "cancelled"
             hudVM.activePlan = plan
@@ -404,8 +438,9 @@ final class AppController: ObservableObject {
 
     private func pushAXSnapshotIfNeeded(force: Bool = false) {
         guard hudVM.isConnected, hudVM.screenEnabled || force else { return }
+        let targetPid = (hudVM.mode == .background) ? backgroundTargetPid : nil
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let snap = AXTreeInspector.captureActiveWindowSnapshot() else { return }
+            guard let snap = AXTreeInspector.captureWindowSnapshot(forPid: targetPid) else { return }
             if let wf = snap.windowFrame {
                 Task { await self?.screenStreamer.switchToDisplay(containing: wf.cgRect) }
             }
@@ -448,13 +483,27 @@ final class AppController: ObservableObject {
             if let env = try? decoder.decode(WireEnvelope<SettingsStatePayload>.self, from: data) {
                 hudVM.settingsState = env.payload
                 hudVM.plannerEnabled = env.payload.plannerEnabled
+                if let p = AgentProvider(rawValue: env.payload.defaultProvider) {
+                    hudVM.provider = p
+                }
                 Task { await screenStreamer.updateBlockedApps(env.payload.privacyBlockedApps) }
                 if !didCheckOnboarding {
                     didCheckOnboarding = true
-                    let needsSetup = (!env.payload.hasGeminiKey && !env.payload.hasOpenaiKey) || !hudVM.hasScreenPermission
+                    let needsSetup = (!env.payload.hasGeminiKey && !env.payload.hasOpenaiKey && hudVM.provider != .ollama) || !hudVM.hasScreenPermission
                     if needsSetup {
                         openOnboarding()
                     }
+                }
+            }
+
+        case "mode.sync":
+            if let env = try? decoder.decode(WireEnvelope<ModeSyncPayload>.self, from: data),
+               let newMode = AgentMode(rawValue: env.payload.mode) {
+                hudVM.mode = newMode
+                safetyMonitor.isBackgroundMode = (newMode == .background)
+                if newMode != .background {
+                    backgroundTargetPid = nil
+                    inputExecutor.resetBackgroundTarget()
                 }
             }
 
@@ -518,6 +567,17 @@ final class AppController: ObservableObject {
                 hudVM.statusMessage = env.payload.title
             }
 
+        case "app_auth.request":
+            guard header.epochId >= currentEpoch else { return }
+            if let env = try? decoder.decode(WireEnvelope<AppAuthRequestPayload>.self, from: data) {
+                safetyMonitor.isAgentActing = false
+                soundCues.play(.confirm)
+                overlayStore.showAppAuth(env.payload)
+                overlayController.setInteractive(true, for: env.payload.targetRect)
+                hudVM.state = "confirming"
+                hudVM.statusMessage = "等待授权操控：\(env.payload.appName)"
+            }
+
         case "capture.request_hd":
             if let env = try? decoder.decode(WireEnvelope<CaptureHDRequestPayload>.self, from: data) {
                 let req = env.payload
@@ -552,7 +612,8 @@ final class AppController: ObservableObject {
         }
 
         let readOnlyTools: Set<String> = ["wait", "clipboard_read"]
-        guard hudVM.mode == .act || readOnlyTools.contains(cmd.kind) else {
+        let isActingAllowed = (hudVM.mode == .act || hudVM.mode == .background)
+        guard isActingAllowed || readOnlyTools.contains(cmd.kind) else {
             brainClient.sendEnvelope(
                 type: "action.result",
                 epochId: currentEpoch,
@@ -565,7 +626,11 @@ final class AppController: ObservableObject {
         if effectiveCmd.previewMs == nil {
             effectiveCmd.previewMs = hudVM.pacing.previewDelayMs
         }
+        if effectiveCmd.executionMode == nil {
+            effectiveCmd.executionMode = (hudVM.mode == .background) ? "background" : "act"
+        }
 
+        safetyMonitor.isBackgroundMode = (effectiveCmd.executionMode == "background")
         safetyMonitor.isAgentActing = true
         soundCues.enabled = hudVM.soundCuesEnabled
         Task { [weak self] in
@@ -574,7 +639,7 @@ final class AppController: ObservableObject {
                 effectiveCmd,
                 isStillValid: { [weak self] in
                     guard let self else { return false }
-                    return epochId >= self.currentEpoch && (self.hudVM.mode == .act || readOnlyTools.contains(cmd.kind))
+                    return epochId >= self.currentEpoch && (self.hudVM.mode == .act || self.hudVM.mode == .background || readOnlyTools.contains(cmd.kind))
                 },
                 onPointerPreview: { [weak self] pt, label, ripple in
                     Task { @MainActor in
@@ -586,6 +651,9 @@ final class AppController: ObservableObject {
                 }
             )
             self.safetyMonitor.isAgentActing = false
+            if effectiveCmd.executionMode == "background", let pid = outcome.postAx?.pid {
+                self.backgroundTargetPid = pid
+            }
             if let wf = outcome.postAx?.windowFrame {
                 await self.screenStreamer.switchToDisplay(containing: wf.cgRect)
             }

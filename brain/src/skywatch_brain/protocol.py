@@ -61,6 +61,7 @@ class AXElementNode(BaseModel):
 class AXWindowSnapshot(BaseModel):
     app_name: str = ""
     bundle_id: str = ""
+    pid: int | None = None
     window_title: str = ""
     window_frame: WireRect | None = None
     elements: list[AXElementNode] = Field(default_factory=list)
@@ -117,6 +118,8 @@ class ActionCommand(BaseModel):
     ms: int | None = None
     preview_ms: int | None = None
     verify_after: bool = True
+    execution_mode: Literal["act", "background"] = "act"
+    target_pid: int | None = None
 
 
 class ConfirmRequest(BaseModel):
@@ -126,6 +129,14 @@ class ConfirmRequest(BaseModel):
     risk: Literal["medium", "high"] = "high"
     target_rect: WireRect | None = None
     action_summary: str
+
+
+class AppAuthRequest(BaseModel):
+    auth_id: str
+    bundle_id: str
+    app_name: str
+    action_summary: str
+    target_rect: WireRect | None = None
 
 
 class PlanStep(BaseModel):

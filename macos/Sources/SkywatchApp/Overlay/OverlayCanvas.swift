@@ -48,7 +48,7 @@ struct OverlayCanvasView: View {
             }
 
             // High-risk confirmation gate (only on target display)
-            if let confirm = store.pendingConfirm, shouldShowConfirmOnThisDisplay(confirm) {
+            if let confirm = store.pendingConfirm, shouldShowOnThisDisplay(targetRect: confirm.targetRect) {
                 ConfirmOverlayView(
                     confirm: confirm,
                     displayRect: displayRect,
@@ -56,10 +56,19 @@ struct OverlayCanvasView: View {
                     onCancel: { store.resolveConfirm(approved: false) }
                 )
             }
+
+            // Skyfall-style per-app first-time authorization gate
+            if let auth = store.pendingAppAuth, shouldShowOnThisDisplay(targetRect: auth.targetRect) {
+                AppAuthOverlayView(
+                    request: auth,
+                    displayRect: displayRect,
+                    onDecision: { decision in store.resolveAppAuth(decision: decision) }
+                )
+            }
         }
         .frame(width: displayRect.width, height: displayRect.height, alignment: .topLeading)
         .ignoresSafeArea()
-        .allowsHitTesting(store.pendingConfirm != nil)
+        .allowsHitTesting(store.pendingConfirm != nil || store.pendingAppAuth != nil)
     }
 
     private var localItems: [OverlayItem] {
@@ -73,8 +82,8 @@ struct OverlayCanvasView: View {
         store.ripples.filter { displayRect.contains($0.point) }
     }
 
-    private func shouldShowConfirmOnThisDisplay(_ confirm: ConfirmRequestPayload) -> Bool {
-        if let rect = confirm.targetRect {
+    private func shouldShowOnThisDisplay(targetRect: WireRect?) -> Bool {
+        if let rect = targetRect {
             let center = CGPoint(x: rect.x + rect.w / 2, y: rect.y + rect.h / 2)
             return displayRect.contains(center)
         }
@@ -454,5 +463,106 @@ private struct ConfirmOverlayView: View {
         let aboveY = ly - cardH / 2 - 18
         let idealY = belowY + cardH / 2 < h - 24 ? belowY : max(cardH / 2 + 32, aboveY)
         return CGPoint(x: idealX, y: idealY)
+    }
+}
+
+private struct AppAuthOverlayView: View {
+    let request: AppAuthRequestPayload
+    let displayRect: CGRect
+    let onDecision: (String) -> Void
+
+    var body: some View {
+        let accent = SkyTheme.sky
+
+        ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 9) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundColor(accent)
+                        .font(.system(size: 17, weight: .bold))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("首次操控应用授权")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                        Text(request.bundleId.isEmpty ? request.appName : "\(request.appName) · \(request.bundleId)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+
+                Text(request.actionSummary)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.94))
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.08)))
+
+                Text("允许 Skywatch 操作「\(request.appName)」吗？可在偏好设置 → 隐私与白名单中随时撤销。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button(action: { onDecision("allow_once") }) {
+                        Text("本次允许")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.white)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.16)))
+
+                    Button(action: { onDecision("always_allow") }) {
+                        Text("始终允许")
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.return, modifiers: [])
+                    .foregroundColor(.black)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(accent))
+
+                    Button(action: { onDecision("guide_only") }) {
+                        Text("仅引导")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(SkyTheme.emerald)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(SkyTheme.emerald.opacity(0.18)))
+                }
+
+                HStack {
+                    Spacer()
+                    Button(action: { onDecision("deny") }) {
+                        Text("取消本次操作 (Esc)")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.62))
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.escape, modifiers: [])
+                }
+            }
+            .padding(16)
+            .frame(width: 396)
+            .background(
+                ZStack {
+                    VisualEffectBlur(material: .hudWindow)
+                    Color(red: 0.06, green: 0.07, blue: 0.11).opacity(0.82)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(accent.opacity(0.8), lineWidth: 1.5)
+                )
+                .shadow(color: Color.black.opacity(0.55), radius: 24, y: 10)
+            )
+            .position(CGPoint(x: displayRect.width / 2, y: displayRect.height * 0.36))
+        }
     }
 }

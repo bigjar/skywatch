@@ -32,7 +32,7 @@ class SessionState:
     displays: list[DisplayDescriptor] = field(default_factory=list)
     active_capture_rect: WireRect | None = None
     provider: str = "gemini"
-    mode: str = "act"  # "guide" | "act"
+    mode: str = "act"  # "guide" | "background" | "act"
     pacing: str = "balanced"  # "deliberate" | "balanced" | "fast"
     mic_enabled: bool = False
     screen_enabled: bool = True
@@ -40,11 +40,13 @@ class SessionState:
 
     latest_ax: AXWindowSnapshot | None = None
     latest_jpeg: bytes | None = None
+    target_pid: int | None = None
     metrics: SessionMetrics = field(default_factory=SessionMetrics)
 
     active_plan_task: asyncio.Task[Any] | None = None
     pending_actions: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     pending_confirms: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
+    pending_app_auths: dict[str, asyncio.Future[str]] = field(default_factory=dict)
     pending_hd_frames: dict[str, asyncio.Future[tuple[HDFrameMetadata, bytes]]] = field(
         default_factory=dict
     )
@@ -72,6 +74,11 @@ class SessionState:
                 fut.set_result(False)
         self.pending_confirms.clear()
 
+        for fut in list(self.pending_app_auths.values()):
+            if not fut.done():
+                fut.set_result("deny")
+        self.pending_app_auths.clear()
+
         for fut in list(self.pending_hd_frames.values()):
             if not fut.done():
                 fut.cancel()
@@ -91,6 +98,11 @@ class SessionState:
         fut = self.pending_confirms.pop(confirm_id, None)
         if fut and not fut.done():
             fut.set_result(approved)
+
+    def resolve_app_auth(self, auth_id: str, decision: str) -> None:
+        fut = self.pending_app_auths.pop(auth_id, None)
+        if fut and not fut.done():
+            fut.set_result(decision)
 
     def resolve_hd_frame(self, meta: HDFrameMetadata, jpeg: bytes) -> None:
         fut = self.pending_hd_frames.pop(meta.request_id, None)

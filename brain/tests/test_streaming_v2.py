@@ -138,7 +138,7 @@ async def test_ptt_wav_syncs_swift_epoch_id_without_stale_epoch(monkeypatch: pyt
 
     monkeypatch.setattr(main_mod, "transcribe_ptt_wav", fake_stt)
 
-    cfg = Settings(openai_api_key="sk-fake", gemini_api_key="", skywatch_token="tok")
+    cfg = Settings(openai_api_key="sk-fake", gemini_api_key="", skywatch_token="tok", skywatch_require_app_auth=False)
 
     async def handler(ws: Any) -> None:
         session = main_mod.BrainSession(ws, cfg)

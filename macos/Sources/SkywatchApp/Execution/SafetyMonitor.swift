@@ -19,6 +19,9 @@ final class SafetyMonitor {
             }
         }
     }
+    /// In Background mode (CGEventPostToPid), physical mouse activity does NOT interrupt so the user
+    /// can keep working freely; Esc always remains an instant kill-switch.
+    var isBackgroundMode: Bool = false
     var onInterrupt: ((String) -> Void)?
 
     func start() {
@@ -95,7 +98,7 @@ final class SafetyMonitor {
             return
         }
 
-        guard isAgentActing else {
+        guard isAgentActing && !isBackgroundMode else {
             lastPhysicalPoint = event.location
             return
         }

@@ -1,41 +1,48 @@
 # Skywatch
 
-A commercial-grade, macOS-native real-time computer-use and visual-guidance desktop agent inspired by OpenAI Skydive.
+A commercial-grade, macOS-native real-time computer-use and visual-guidance desktop agent inspired by OpenAI Skydive, Freefall, and Skyfall.
 
-## Highlights (v1.0)
+## Highlights (v3.0)
 
-### Product, UI & Interaction (`macos/` — Swift 6 / AppKit + SwiftUI)
-- **Liquid Glass Progressive HUD (`Option + Space`)**: Native `NSVisualEffectView` floating capsule that collapses to a sleek status pill or expands into a Command & Plan Studio with live acoustic RMS orb, prompt suggestions, step timeline, activity feed, and grounding telemetry.
-- **Multi-Display Visual Overlays**: Independent full-screen click-through `NSPanel` per connected display supporting luminous highlight boxes, numbered step badges, pulsing callout circles, curved arrows, focus-dimming **Spotlight** cutouts, smooth virtual cursor, click ripples, and **Ambient Screen Edge Glow** for peripheral live awareness.
-- **First-Run Onboarding Wizard & 4-Tab Preferences Studio (`⌘,`)**: Guided macOS permission setup, in-app API key configuration (persisted locally to `brain/.env` with `0600` permissions + hot-reload), privacy app exclusion list, and grounding diagnostics.
-- **Tactile Feedback & Instant Safety Takeover**: Subtle optional macOS sound cues, interactive keyboard-accelerated Confirm cards (`Return` to approve / `Esc` to cancel), and a Quartz Event Tap that detects physical mouse takeover or `Esc` in milliseconds while ignoring Skywatch's own magic-tagged synthetic events.
+### 1. Three Execution Modes (`macos/` — Swift / AppKit + SwiftUI)
+- **引导 (Guide)**: Click-through multi-display overlays (boxes, circles, curved arrows, focus-dimming Spotlight) with zero OS input.
+- **后台 (Background — `AX` + `CGEventPostToPid`)**: Acts silently inside the target app without moving your physical mouse pointer or stealing keyboard focus (`kAXPressAction`, `kAXSelectedTextAttribute`/`kAXValueAttribute`, and `CGEvent.postToPid` with AppKit window-routing fields `91/92`). Physical mouse work in other apps never triggers false interrupts while `Esc` stays an instant kill-switch.
+- **操控 (Act / Drive)**: Full human-like cursor glide, IME-safe clipboard-preserving CJK typing, and instant `Esc` / physical mouse takeover interrupt.
 
-### Intelligence & macOS Execution Engine (`brain/` — Python 3.11 + `uv`)
-- **Dual Real-Time Multimodal Providers**: Switch live between **Gemini Live API** (WebSocket native audio + video + tools) and **OpenAI Realtime API** (with 16kHz→24kHz PCM resampler and bounded **sliding-window screen-frame pruning** to prevent context blowup).
-- **Fast / Slow Dual-Brain Architecture**: Fast Live Brain handles full-duplex voice, barge-in, visual guidance, and quick actions; Slow-Brain **TaskPlanner** decomposes complex multi-step workflows, streams real-time progress to the HUD timeline, and performs self-healing retries.
-- **Two-Stage Precision Grounding**:
-  - **L1 (<50ms, zero tokens)**: Semantic + CJK-aware matching against active `AXUIElement` tree.
-  - **L2 (Set-of-Mark + 1:1 HD / ROI)**: Annotates on-demand 1:1 Retina captures with numbered `[1]..[N]` SoM tags for high-precision clicking on Chrome, Electron, and 4K UIs.
-- **Closed-Loop Verification & IME-Safe Hybrid Control**:
-  - Every UI mutation waits for settle and returns post-action AX tree & `ui_changed` status.
-  - Non-ASCII / Chinese text uses clipboard-preserving `Cmd+V` injection (zero IME garbling).
-  - Hybrid native tools (`open_url`, `open_app`, `clipboard_read/write`, safety-gated `run_applescript`) complete system tasks in a single step.
-- **Privacy & Audit**: Compositor-level `SCContentFilter` excludes Skywatch's own windows **plus** privacy-blocked apps (1Password, Keychain Access, Bitwarden, etc.), focused `AXSecureTextField` password boxes are masked pre-encode, and all actions/confirmations log to `~/.skywatch/audit.jsonl`.
+### 2. Skyfall-Style Per-App First-Time Authorization Whitelist
+- Before mutating any app for the first time, Skywatch pauses and displays a Liquid Glass authorization card: **「本次允许」 / 「始终允许」 / 「仅引导」 / 「取消」**.
+- Decisions persist cleanly in `~/.skywatch/app_permissions.json` (`0600`) and can be modified or revoked anytime in **偏好设置 → 隐私与白名单**.
+- Compositor-level `SCContentFilter` also excludes Skywatch overlays and privacy-blocked apps (1Password, Keychain Access, Bitwarden, etc.), while focused `AXSecureTextField` password fields are masked pre-encode.
+
+### 3. Cloud + 100% Local Offline Stack + Local MCP Server (`skywatch-mcp`)
+- **Cloud Streaming**: GPT-6.1 Terra (`/v1/responses` SSE with `reasoning.effort="none"`) & Gemini Vision streaming line-by-line DSL execution, plus fast Push-to-Talk (`gpt-4o-transcribe`).
+- **Local Offline Ollama + Local Whisper STT**: Switch provider to **Ollama** (`http://127.0.0.1:11434/v1`, e.g., `qwen2.5vl:7b`) and STT to **Local Whisper** (`http://127.0.0.1:8178/v1/audio/transcriptions`, strictly loopback-only so audio never leaves your Mac).
+- **Local MCP Server (`skywatch-mcp`)**: Exposes `skywatch_observe`, `skywatch_run_task`, `skywatch_act`, `skywatch_overlay`, `skywatch_set_mode`, and `skywatch_stop` over JSON-RPC 2.0 stdio to Claude Code, Codex CLI, and Cursor — routing through the live signed `Skywatch.app` session, Background executor, and per-app whitelist!
 
 ## Quick Start
 
 ```bash
-# 1. Install Python Brain dependencies
+# 1. Install Python Brain & MCP CLI
 cd brain && uv sync --extra dev
 
-# 2. Launch Skywatch (auto-opens Onboarding Wizard to grant permissions & enter API keys)
-cd .. && ./scripts/dev.sh
+# 2. Build, sign (Apple Development), and install to /Applications/Skywatch.app
+cd .. && SKYWATCH_INSTALL_APPS=1 ./scripts/build_app.sh
+open /Applications/Skywatch.app
 ```
 
-Or build the standalone native `.app` bundle:
-```bash
-./scripts/build_app.sh
-open build/Skywatch.app
+## Connect Claude Code / Codex / Cursor via MCP
+
+Make sure `/Applications/Skywatch.app` is running, then add `skywatch-mcp` to your MCP config:
+
+```json
+{
+  "mcpServers": {
+    "skywatch": {
+      "command": "uv",
+      "args": ["--directory", "/Users/wangjie/Documents/code/skywatch/brain", "run", "skywatch-mcp"]
+    }
+  }
+}
 ```
 
 ## Testing & Verification
@@ -44,6 +51,6 @@ open build/Skywatch.app
 # Swift native macOS app
 cd macos && swift build
 
-# Python Brain unit, grounding, planner, safety, and WebSocket E2E tests
+# Python Brain + MCP unit & E2E tests + lint
 cd brain && uv run pytest -v && uv run ruff check src tests
 ```

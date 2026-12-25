@@ -236,7 +236,6 @@ class OpenAIRealtimeProvider(LiveProvider):
         url = f"wss://api.openai.com/v1/realtime?model={self.model}"
         headers = {
             "Authorization": f"Bearer {self.settings.openai_api_key}",
-            "OpenAI-Beta": "realtime=v1",
         }
         tools_payload = [
             {
@@ -250,7 +249,7 @@ class OpenAIRealtimeProvider(LiveProvider):
 
         while not self._stop_event.is_set():
             try:
-                await callbacks.on_status("watching", f"Connecting OpenAI Realtime ({self.model})...")
+                await callbacks.on_status("watching", f"正在连接 OpenAI Realtime ({self.model})…")
                 async with websockets.connect(url, additional_headers=headers, max_size=16 * 1024 * 1024) as ws:
                     self._ws = ws
                     self._screen_item_ids.clear()
@@ -258,21 +257,32 @@ class OpenAIRealtimeProvider(LiveProvider):
                         {
                             "type": "session.update",
                             "session": {
-                                "modalities": ["audio", "text"],
+                                "type": "realtime",
+                                "model": self.model,
                                 "instructions": SYSTEM_PROMPT,
-                                "voice": "alloy",
-                                "input_audio_format": "pcm16",
-                                "output_audio_format": "pcm16",
-                                "turn_detection": {
-                                    "type": "server_vad",
-                                    "interrupt_response": True,
+                                "output_modalities": ["audio"],
+                                "audio": {
+                                    "input": {
+                                        "format": {"type": "audio/pcm", "rate": 24000},
+                                        "noise_reduction": {"type": "far_field"},
+                                        "transcription": {"model": "gpt-4o-mini-transcribe"},
+                                        "turn_detection": {
+                                            "type": "server_vad",
+                                            "create_response": True,
+                                            "interrupt_response": True,
+                                        },
+                                    },
+                                    "output": {
+                                        "format": {"type": "audio/pcm", "rate": 24000},
+                                        "voice": "marin",
+                                    },
                                 },
                                 "tools": tools_payload,
                                 "tool_choice": "auto",
                             },
                         }
                     )
-                    await callbacks.on_status("listening", f"OpenAI Realtime ready ({self.model})")
+                    await callbacks.on_status("listening", f"OpenAI Realtime 已就绪 ({self.model})")
 
                     async for raw in ws:
                         if self._stop_event.is_set():
@@ -291,6 +301,10 @@ class OpenAIRealtimeProvider(LiveProvider):
 
     async def _handle_event(self, event: dict[str, Any], callbacks: ProviderCallbacks) -> None:
         ev_type = event.get("type", "")
+
+        if ev_type in {"session.created", "session.updated"}:
+            logger.info("OpenAI Realtime %s (model=%s)", ev_type, self.model)
+            return
 
         if ev_type == "input_audio_buffer.speech_started":
             await callbacks.on_barge_in()
@@ -347,4 +361,5 @@ class OpenAIRealtimeProvider(LiveProvider):
         if ev_type == "error":
             err = event.get("error", {})
             msg = err.get("message", str(err))
+            logger.error("OpenAI Realtime server error: %s", err)
             await callbacks.on_status("error", f"OpenAI error: {msg}")

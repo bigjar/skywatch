@@ -20,6 +20,7 @@ enum PermissionManager {
     static func requestAccessibility() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
     }
 
     static func hasMicrophone() -> Bool {
@@ -27,11 +28,31 @@ enum PermissionManager {
     }
 
     static func requestMicrophone(completion: @escaping (Bool) -> Void) {
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            DispatchQueue.main.async {
-                completion(granted)
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch status {
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    completion(granted)
+                }
             }
+        case .denied, .restricted:
+            openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+            completion(false)
+        case .authorized:
+            completion(true)
+        @unknown default:
+            completion(false)
         }
+    }
+
+    static func relaunchApp() {
+        let appURL = Bundle.main.bundleURL
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-n", appURL.path]
+        try? proc.run()
+        NSApp.terminate(nil)
     }
 
     private static func openSystemSettings(_ urlString: String) {

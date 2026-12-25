@@ -126,6 +126,21 @@ struct OnboardingView: View {
                     action: { vm.onRequestPermissions?(.microphone) }
                 )
             }
+
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Text("若已打开开关但仍未生效，请先在系统设置中选中旧条目点「-」删除后重加，再点右侧重启。")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button("重启生效") {
+                    PermissionManager.relaunchApp()
+                }
+                .controlSize(.small)
+            }
+            .padding(.top, 2)
         }
     }
 
